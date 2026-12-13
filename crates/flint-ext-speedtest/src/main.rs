@@ -1,7 +1,7 @@
 //! Measures internet speed against Cloudflare's speed endpoints and reports it live.
 
 use std::io::{self, Read};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +16,8 @@ const DOWNLOAD_WINDOW: Duration = Duration::from_secs(10);
 const UPLOAD_WINDOW: Duration = Duration::from_secs(10);
 const UPLOAD_CHUNK: u64 = 1_000_000;
 // Asked for up front; reading stops at the window, so fast links never receive it all.
-const DOWNLOAD_BYTES: u64 = 1_000_000_000;
+// (Cloudflare rejects larger requests with 403.)
+const DOWNLOAD_BYTES: u64 = 25_000_000;
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY: &str = "speedtest";
@@ -78,10 +79,86 @@ enum Status {
 struct State {
     generation: u64,
     status: Status,
-    cancel: Option<mpsc::Sender<()>>,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+const PING_KEY: &str = "speedtest:ping";
+const DOWNLOAD_KEY: &str = "speedtest:download";
+const UPLOAD_KEY: &str = "speedtest:upload";
+
+/// One metric row: its value, or "measuring…" while the job is there or further.
+fn metric_row(
+    key: &str,
+    title: &str,
+    icon: &str,
+    value: Option<String>,
+    measuring: bool,
+    _summary: &str,
+) -> Item {
+    let detail = match (value, measuring) {
+        (Some(value), _) => value,
+        (None, true) => "measuring…".into(),
+        (None, false) => "not measured".into(),
+    };
+    let item = Item::new(key, title).icon(icon).detail(detail).action(COPY);
+    if measuring {
+        item.add_action(Action::new(CANCEL, "Cancel"))
+    } else {
+        item.add_action(Action::new(COPY, format!("Copy {title}")))
+            .add_action(Action::new("default", format!("Copy {title}")))
+    }
+    .kind("Speed test")
 }
 
 impl State {
+    fn rows(&self) -> Vec<Item> {
+        let row = self.row();
+        let (speeds, measuring) = match &self.status {
+            Status::MeasuringPing => (Speeds::default(), true),
+            Status::MeasuringDownload(speeds)
+            | Status::MeasuringUpload(speeds)
+            | Status::Done(speeds)
+            | Status::Failed(_, speeds) => (
+                speeds.clone(),
+                !matches!(self.status, Status::Done(_) | Status::Failed(..)),
+            ),
+            Status::Idle => return vec![row],
+        };
+        let summary = speeds.summary();
+        let phase = match &self.status {
+            Status::MeasuringPing => 0,
+            Status::MeasuringDownload(_) => 1,
+            _ => 2,
+        };
+        vec![
+            row,
+            metric_row(
+                PING_KEY,
+                "Ping",
+                "network-wireless-symbolic",
+                speeds.ping.map(|ping| format!("{} ms", ping.as_millis())),
+                measuring && phase <= 0,
+                &summary,
+            ),
+            metric_row(
+                DOWNLOAD_KEY,
+                "Download",
+                "network-wireless-symbolic",
+                speeds.download.map(Speeds::megabits),
+                measuring && phase <= 1,
+                &summary,
+            ),
+            metric_row(
+                UPLOAD_KEY,
+                "Upload",
+                "network-wireless-symbolic",
+                speeds.upload.map(Speeds::megabits),
+                measuring && phase <= 2,
+                &summary,
+            ),
+        ]
+    }
+
     fn row(&self) -> Item {
         let item = Item::new(KEY, "Speed Test").icon("network-wireless-symbolic");
         match &self.status {
@@ -114,13 +191,13 @@ impl State {
     }
 }
 
-fn cancelled(receiver: &Receiver<()>) -> bool {
-    receiver.recv_timeout(Duration::ZERO) != Err(RecvTimeoutError::Timeout)
+fn cancelled(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Relaxed)
 }
 
 /// Downloads until the window ends, the body does, or the measurement is cancelled.
 /// Returns bytes moved and how long it took.
-fn download_transfer(receiver: &Receiver<()>) -> Result<(u64, Duration), String> {
+fn download_transfer(stop: &AtomicBool) -> Result<(u64, Duration), String> {
     let start = Instant::now();
     let mut response = TRANSFERS
         .get(format!("{ENDPOINT}/__down?bytes={DOWNLOAD_BYTES}"))
@@ -130,7 +207,7 @@ fn download_transfer(receiver: &Receiver<()>) -> Result<(u64, Duration), String>
     let mut reader = response.body_mut().as_reader();
     let mut buffer = [0u8; 65536];
     loop {
-        if cancelled(receiver) || start.elapsed() >= DOWNLOAD_WINDOW {
+        if cancelled(stop) || start.elapsed() >= DOWNLOAD_WINDOW {
             break;
         }
         match reader.read(&mut buffer) {
@@ -143,33 +220,61 @@ fn download_transfer(receiver: &Receiver<()>) -> Result<(u64, Duration), String>
     Ok((moved, start.elapsed()))
 }
 
-/// Uploads a chunk at a time until the window ends or the measurement is cancelled.
-fn upload_transfer(receiver: &Receiver<()>) -> Result<(u64, Duration), String> {
-    let payload = vec![0u8; UPLOAD_CHUNK as usize];
+/// Uploads chunks on a few connections at once until the window ends or the measurement
+/// is cancelled: on high-latency links the gaps between chunks overlap instead of adding up.
+fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
+    const CONNECTIONS: usize = 4;
     let start = Instant::now();
-    let mut moved = 0u64;
-    loop {
-        if cancelled(receiver) || start.elapsed() >= UPLOAD_WINDOW {
-            break;
-        }
-        let sent = TRANSFERS
-            .post(format!("{ENDPOINT}/__up"))
-            .send(&payload[..])
-            .map_err(|error| error.to_string());
-        if sent.is_err() && moved > 0 {
-            break;
-        }
-        sent?;
-        moved += payload.len() as u64;
+    let moved = Arc::new(AtomicU64::new(0));
+    let first_error = Arc::new(Mutex::new(None::<String>));
+    let mut joins = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let payload = vec![0u8; UPLOAD_CHUNK as usize];
+        let moved = moved.clone();
+        let first_error = first_error.clone();
+        let stop = stop.clone();
+        joins.push(thread::spawn(move || {
+            loop {
+                if cancelled(&stop) || start.elapsed() >= UPLOAD_WINDOW {
+                    break;
+                }
+                match TRANSFERS
+                    .post(format!("{ENDPOINT}/__up"))
+                    .send(&payload[..])
+                {
+                    Ok(_) => {
+                        moved.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        let mut first = first_error.lock().unwrap();
+                        if first.is_none() {
+                            *first = Some(error.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+        }));
     }
-    Ok((moved, start.elapsed()))
+    for join in joins {
+        let _ = join.join();
+    }
+    let moved = moved.load(Ordering::Relaxed);
+    if moved == 0 {
+        match first_error.lock().unwrap().take() {
+            Some(error) => Err(error),
+            None => Ok((0, start.elapsed())),
+        }
+    } else {
+        Ok((moved, start.elapsed()))
+    }
 }
 
-fn measure_ping(receiver: &Receiver<()>) -> Result<Duration, String> {
+fn measure_ping(stop: &AtomicBool) -> Result<Duration, String> {
     let mut best: Option<Duration> = None;
     let mut last_error = String::new();
     for _ in 0..PING_TRIES {
-        if cancelled(receiver) {
+        if cancelled(stop) {
             break;
         }
         let start = Instant::now();
@@ -193,34 +298,34 @@ fn measure_ping(receiver: &Receiver<()>) -> Result<Duration, String> {
     best.ok_or(last_error)
 }
 
-fn measure_download(receiver: &Receiver<()>) -> Result<f64, String> {
-    download_transfer(receiver).map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
+fn measure_download(stop: &AtomicBool) -> Result<f64, String> {
+    download_transfer(stop).map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
 }
 
-fn measure_upload(receiver: &Receiver<()>) -> Result<f64, String> {
-    upload_transfer(receiver).map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
+fn measure_upload(stop: &Arc<AtomicBool>) -> Result<f64, String> {
+    upload_transfer(stop).map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
 }
 
 struct Job {
     generation: u64,
-    receiver: Receiver<()>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Job {
     fn run(
         self,
         state: &Mutex<State>,
-        ping: impl Fn(&Receiver<()>) -> Result<Duration, String>,
-        download: impl Fn(&Receiver<()>) -> Result<f64, String>,
-        upload: impl Fn(&Receiver<()>) -> Result<f64, String>,
+        ping: impl Fn(&AtomicBool) -> Result<Duration, String>,
+        download: impl Fn(&AtomicBool) -> Result<f64, String>,
+        upload: impl Fn(&Arc<AtomicBool>) -> Result<f64, String>,
         mut changed: impl FnMut(),
     ) {
         macro_rules! phase {
             ($status:expr, $measure:expr, $apply:expr) => {
-                if self.receiver.recv_timeout(Duration::ZERO) != Err(RecvTimeoutError::Timeout) {
+                if cancelled(&self.stop) {
                     return;
                 }
-                let measured = $measure(&self.receiver);
+                let measured = $measure(&self.stop);
                 {
                     let mut state = state.lock().unwrap();
                     if state.generation != self.generation {
@@ -290,11 +395,18 @@ impl Extension for SpeedTest {
                 return Vec::new();
             }
         }
-        vec![self.state.lock().unwrap().row().score(300.0)]
+        self.state
+            .lock()
+            .unwrap()
+            .rows()
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| row.score(300.0 - index as f32))
+            .collect()
     }
 
     fn run_action(&mut self, key: &str, action: &str) -> Effect {
-        if key != KEY {
+        if key != KEY && key != PING_KEY && key != DOWNLOAD_KEY && key != UPLOAD_KEY {
             return Effect::Stay;
         }
         let Some(handle) = self.handle.clone() else {
@@ -303,16 +415,38 @@ impl Extension for SpeedTest {
         match action {
             COPY => {
                 let state = self.state.lock().unwrap();
-                if let Status::Done(result) = &state.status {
-                    handle.copy(&result.summary(), false);
-                    return Effect::Hide;
-                }
-                Effect::Stay
+                let text = match key {
+                    KEY => match &state.status {
+                        Status::Done(result) | Status::Failed(_, result)
+                            if !result.summary().is_empty() =>
+                        {
+                            result.summary()
+                        }
+                        _ => return Effect::Stay,
+                    },
+                    _ => {
+                        let Some(speeds) = state.status.clone_result() else {
+                            return Effect::Stay;
+                        };
+                        let value = match key {
+                            PING_KEY => speeds.ping.map(|ping| format!("{} ms", ping.as_millis())),
+                            DOWNLOAD_KEY => speeds.download.map(Speeds::megabits),
+                            UPLOAD_KEY => speeds.upload.map(Speeds::megabits),
+                            _ => None,
+                        };
+                        match value {
+                            Some(value) => value,
+                            None => return Effect::Stay,
+                        }
+                    }
+                };
+                handle.copy(&text, false);
+                Effect::Hide
             }
             CANCEL => {
                 let mut state = self.state.lock().unwrap();
-                if let Some(cancel) = state.cancel.take() {
-                    let _ = cancel.send(());
+                if let Some(stop) = state.stop.take() {
+                    stop.store(true, Ordering::Relaxed);
                 }
                 state.generation += 1;
                 state.status = Status::Idle;
@@ -321,25 +455,21 @@ impl Extension for SpeedTest {
                 Effect::Stay
             }
             "default" => {
-                let (sender, receiver) = mpsc::channel();
-                let generation = {
+                let (generation, stop) = {
                     let mut state = self.state.lock().unwrap();
-                    if let Some(cancel) = state.cancel.take() {
-                        let _ = cancel.send(());
+                    if let Some(stop) = state.stop.take() {
+                        stop.store(true, Ordering::Relaxed);
                     }
                     state.generation += 1;
-                    state.cancel = Some(sender);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    state.stop = Some(stop.clone());
                     state.status = Status::MeasuringPing;
-                    state.generation
+                    (state.generation, stop)
                 };
                 handle.changed();
                 let state = self.state.clone();
                 thread::spawn(move || {
-                    Job {
-                        generation,
-                        receiver,
-                    }
-                    .run(
+                    Job { generation, stop }.run(
                         &state,
                         measure_ping,
                         measure_download,
@@ -396,13 +526,12 @@ mod tests {
         let state = Mutex::new(State {
             generation: 1,
             status: Status::MeasuringPing,
-            cancel: None,
+            stop: None,
         });
-        let (_sender, receiver) = mpsc::channel();
         let mut changes = 0;
         Job {
             generation: 1,
-            receiver,
+            stop: Arc::new(AtomicBool::new(false)),
         }
         .run(
             &state,
@@ -428,12 +557,11 @@ mod tests {
         let state = Mutex::new(State {
             generation: 1,
             status: Status::MeasuringPing,
-            cancel: None,
+            stop: None,
         });
-        let (_sender, receiver) = mpsc::channel();
         Job {
             generation: 1,
-            receiver,
+            stop: Arc::new(AtomicBool::new(false)),
         }
         .run(
             &state,
@@ -453,10 +581,18 @@ mod tests {
                 }
             )
         );
+        let rows = State {
+            generation: 1,
+            status: status.clone(),
+            stop: None,
+        }
+        .rows();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].title, "Ping");
         let row = State {
             generation: 1,
             status: status.clone(),
-            cancel: None,
+            stop: None,
         }
         .row();
         assert_eq!(row.actions.len(), 1);
