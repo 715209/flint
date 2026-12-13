@@ -118,7 +118,8 @@ impl Selector {
         };
         match key.as_ref() {
             keyboard::Key::Named(Named::Escape) => Some(Outcome::Cancel),
-            _ if self.selection.is_none() || self.drag.is_some() => None,
+            // Not gated on the drag: a release outside the surface never arrives.
+            _ if self.selection.is_none() => None,
             keyboard::Key::Named(Named::Enter) => Some(Outcome::Copy),
             keyboard::Key::Character("c") if modifiers.control() => Some(Outcome::Copy),
             keyboard::Key::Character("s") => Some(Outcome::Save),
