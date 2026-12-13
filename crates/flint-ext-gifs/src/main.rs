@@ -1068,10 +1068,13 @@ fn download_media(url: &str, path: &Path) -> bool {
     if fs::create_dir_all(parent).is_err() {
         return false;
     }
+    // One temporary file per download, so two fetching the same file don't share it.
+    static DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = path.with_extension(format!(
-        "{}.{}.tmp",
+        "{}.{}-{}.tmp",
         path.extension().unwrap_or_default().to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let mut file = match fs::File::create(&temp) {
         Ok(file) => file,
