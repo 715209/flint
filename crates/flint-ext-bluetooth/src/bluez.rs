@@ -4,7 +4,7 @@ use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator, connection::Builder};
 use zbus::fdo::ManagedObjects;
 use zbus::message::{Message, Type};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Error, MatchRule, Result};
 
 use crate::{Commands, Device, Snapshot};
@@ -198,6 +198,18 @@ impl Commands for Connection {
     fn set_connected(&self, device: &str, connected: bool) -> Result<()> {
         let method = if connected { "Connect" } else { "Disconnect" };
         self.call_method(Some(BLUEZ), device, Some(DEVICE), method, &())?;
+        Ok(())
+    }
+
+    fn remove_device(&self, adapter: &str, device: &str) -> Result<()> {
+        let device = ObjectPath::try_from(device).map_err(zbus::Error::from)?;
+        self.call_method(
+            Some(BLUEZ),
+            adapter,
+            Some(ADAPTER),
+            "RemoveDevice",
+            &(device,),
+        )?;
         Ok(())
     }
 }

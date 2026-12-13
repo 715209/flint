@@ -143,6 +143,7 @@ impl MprisBackend for SessionBus {
             Command::PlayPause => "PlayPause",
             Command::Next => "Next",
             Command::Previous => "Previous",
+            Command::Stop => "Stop",
             Command::Shuffle => {
                 let _ = self.toggle_shuffle(&destination);
                 return;

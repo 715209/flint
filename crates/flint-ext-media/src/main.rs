@@ -3,7 +3,7 @@ mod mpris;
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread;
 
-use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 use unicode_casefold::UnicodeCaseFold;
 
 use mpris::SessionBus;
@@ -38,6 +38,7 @@ enum Command {
     Next,
     Previous,
     Shuffle,
+    Stop,
     Switch,
 }
 
@@ -50,6 +51,7 @@ impl Command {
             Self::Next => "next",
             Self::Previous => "previous",
             Self::Shuffle => "shuffle",
+            Self::Stop => "stop",
             Self::Switch => "switch",
         }
     }
@@ -61,8 +63,23 @@ impl Command {
             Self::Next => ("Next track", "Next", "media-skip-forward"),
             Self::Previous => ("Previous track", "Previous", "media-skip-backward"),
             Self::Shuffle => ("Shuffle", "Shuffle", "media-playlist-shuffle"),
-            Self::Switch | Self::PlayPause => unreachable!("not a standalone control"),
+            Self::Stop | Self::Switch | Self::PlayPause => {
+                unreachable!("not a standalone control")
+            }
         }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PlayPause => "Play/Pause",
+            Self::Stop => "Stop",
+            Self::Switch => "Switch",
+            _ => self.control().1,
+        }
+    }
+
+    fn action(self) -> Action {
+        Action::new(self.key(), self.label())
     }
 }
 
@@ -140,29 +157,30 @@ impl Extension for Media {
     }
 
     fn activate(&mut self, key: &str) -> Effect {
+        scope_effect(key.split(':').next().unwrap_or_default())
+    }
+
+    fn run_action(&mut self, key: &str, action: &str) -> Effect {
         let mut parts = key.splitn(3, ':');
         let scope = parts.next().unwrap_or_default();
-        let command = match parts.next() {
-            Some("play") => Some(Command::Play),
-            Some("pause") => Some(Command::Pause),
-            Some("next") => Some(Command::Next),
-            Some("previous") => Some(Command::Previous),
-            Some("shuffle") => Some(Command::Shuffle),
-            Some("play-pause") if scope == "mode" => Some(Command::PlayPause),
-            Some("switch") if scope == "mode" => Some(Command::Switch),
+        let command = match action {
+            "play" => Some(Command::Play),
+            "pause" => Some(Command::Pause),
+            "next" => Some(Command::Next),
+            "previous" => Some(Command::Previous),
+            "shuffle" => Some(Command::Shuffle),
+            "stop" => Some(Command::Stop),
+            "play-pause" if scope == "mode" => Some(Command::PlayPause),
+            "switch" if scope == "mode" => Some(Command::Switch),
             _ => None,
         };
         if matches!(scope, "search" | "mode")
-            && let (Some(command), Some(name)) = (command, parts.next())
+            && let (Some(command), Some(name)) = (command, parts.nth(1))
             && !name.is_empty()
         {
             self.send(Request::Action(command, name.to_owned()));
         }
-        if scope == "mode" {
-            Effect::Stay
-        } else {
-            Effect::Hide
-        }
+        scope_effect(scope)
     }
 
     fn shown(&mut self) {
@@ -206,6 +224,14 @@ fn work(
     }
 }
 
+fn scope_effect(scope: &str) -> Effect {
+    if scope == "mode" {
+        Effect::Stay
+    } else {
+        Effect::Hide
+    }
+}
+
 fn player_label(player: &str) -> String {
     let name = player.split('.').next().unwrap_or_default();
     let mut starts_word = true;
@@ -235,16 +261,45 @@ fn row(scope: &str, command: Command, player: &str, title: impl Into<String>) ->
     Item::new(format!("{scope}:{}:{player}", command.key()), title)
 }
 
-fn control(scope: &str, command: Command, player: &str, title: Option<String>) -> Item {
-    let (label, action, icon) = command.control();
-    row(
+/// The row's own command first (what Enter runs), then the active player's other controls.
+fn actions(first: Action, toggle: Command, shuffle: bool) -> Vec<Action> {
+    let mut actions = vec![first];
+    let covers_toggle = actions[0].id == Command::PlayPause.key();
+    for command in [
+        toggle,
+        Command::Next,
+        Command::Previous,
+        Command::Shuffle,
+        Command::Stop,
+    ] {
+        let skip = command.key() == actions[0].id
+            || (command == toggle && covers_toggle)
+            || (command == Command::Shuffle && !shuffle);
+        if !skip {
+            actions.push(command.action());
+        }
+    }
+    actions
+}
+
+fn control(
+    scope: &str,
+    command: Command,
+    player: &str,
+    title: Option<String>,
+    toggle: Command,
+    shuffle: bool,
+) -> Item {
+    let (label, _, icon) = command.control();
+    let mut item = row(
         scope,
         command,
         player,
         title.unwrap_or_else(|| label.into()),
     )
-    .action(action)
-    .icon(icon)
+    .icon(icon);
+    item.actions = actions(command.action(), toggle, shuffle);
+    item
 }
 
 fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
@@ -265,7 +320,8 @@ fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
     } else {
         Command::Play
     };
-    let (verb, _, _) = toggle.control();
+    let verb = toggle.label();
+    let shuffles = playback.shuffle.is_some();
     if !mode {
         if query.is_empty() {
             return vec![];
@@ -278,7 +334,9 @@ fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
             (Command::Previous, format!("Previous track · {label}")),
         ]
         .into_iter()
-        .map(|(command, title)| control("search", command, name, Some(title)).detail(&detail))
+        .map(|(command, title)| {
+            control("search", command, name, Some(title), toggle, shuffles).detail(&detail)
+        })
         .collect();
     }
 
@@ -291,14 +349,19 @@ fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
     } else {
         &playback.title
     };
+    let mut now_playing = row("mode", Command::PlayPause, name, title)
+        .detail(detail)
+        .kind(label);
+    now_playing.actions = actions(
+        Action::new(Command::PlayPause.key(), verb),
+        toggle,
+        shuffles,
+    );
     let mut rows = vec![
-        row("mode", Command::PlayPause, name, title)
-            .detail(detail)
-            .kind(label)
-            .action(verb),
-        control("mode", toggle, name, None),
-        control("mode", Command::Next, name, None),
-        control("mode", Command::Previous, name, None),
+        now_playing,
+        control("mode", toggle, name, None, toggle, shuffles),
+        control("mode", Command::Next, name, None, toggle, shuffles),
+        control("mode", Command::Previous, name, None, toggle, shuffles),
     ];
     if let Some(shuffle) = playback.shuffle {
         let shuffle = if shuffle { "On" } else { "Off" };
@@ -307,6 +370,8 @@ fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
             Command::Shuffle,
             name,
             Some(format!("Shuffle: {shuffle}")),
+            toggle,
+            shuffles,
         ));
     }
     rows.extend(
@@ -315,13 +380,23 @@ fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
             .iter()
             .filter(|other| *other != name)
             .map(|other| {
-                row(
+                let mut item = row(
                     "mode",
                     Command::Switch,
                     other,
                     format!("Switch to {}", player_label(other)),
-                )
-                .action("Switch")
+                );
+                // Another player's state is unknown here, so it gets the toggle.
+                item.actions = [
+                    Command::Switch,
+                    Command::PlayPause,
+                    Command::Next,
+                    Command::Previous,
+                    Command::Stop,
+                ]
+                .map(Command::action)
+                .to_vec();
+                item
             }),
     );
     if !query.is_empty() {
@@ -387,6 +462,13 @@ mod tests {
         }
     }
 
+    fn labels(row: &Item) -> Vec<(&str, &str)> {
+        row.actions
+            .iter()
+            .map(|action| (action.id.as_str(), action.label.as_str()))
+            .collect()
+    }
+
     fn titles(rows: &[Item]) -> Vec<&str> {
         rows.iter().map(|row| row.title.as_str()).collect()
     }
@@ -416,6 +498,27 @@ mod tests {
                 .all(|row| row.detail == "Song — Artist · Spotify" && row.score.is_none())
         );
         assert_eq!(rows[0].icon.as_deref(), Some("media-playback-pause"));
+        assert_eq!(
+            labels(&rows[0]),
+            [
+                ("pause", "Pause"),
+                ("next", "Next"),
+                ("previous", "Previous"),
+                ("shuffle", "Shuffle"),
+                ("stop", "Stop"),
+            ]
+        );
+        assert_eq!(
+            labels(&rows[1]),
+            [
+                ("next", "Next"),
+                ("pause", "Pause"),
+                ("previous", "Previous"),
+                ("shuffle", "Shuffle"),
+                ("stop", "Stop"),
+            ]
+        );
+        assert!(rows.iter().all(|row| row.action.is_none()));
     }
 
     #[test]
@@ -437,7 +540,27 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].detail, "Artist · Album · Playing");
-        assert_eq!(rows[0].action.as_deref(), Some("Pause"));
+        assert_eq!(
+            labels(&rows[0]),
+            [
+                ("play-pause", "Pause"),
+                ("next", "Next"),
+                ("previous", "Previous"),
+                ("shuffle", "Shuffle"),
+                ("stop", "Stop"),
+            ]
+        );
+        assert_eq!(labels(&rows[4])[0], ("shuffle", "Shuffle"));
+        assert_eq!(
+            labels(&rows[5]),
+            [
+                ("switch", "Switch"),
+                ("play-pause", "Play/Pause"),
+                ("next", "Next"),
+                ("previous", "Previous"),
+                ("stop", "Stop"),
+            ]
+        );
         assert_eq!(rows[0].kind.as_deref(), Some("Spotify"));
         assert_eq!(media.query("ALBUM", true), rows[..1]);
         assert_eq!(media.query("firefox", true), rows[5..]);
@@ -482,6 +605,15 @@ mod tests {
                 "Next track",
                 "Previous track",
                 "Switch to Spotify"
+            ]
+        );
+        assert_eq!(
+            labels(&rows[1]),
+            [
+                ("play", "Play"),
+                ("next", "Next"),
+                ("previous", "Previous"),
+                ("stop", "Stop"),
             ]
         );
         assert_eq!(rows[0].detail, "Stopped");
@@ -531,35 +663,44 @@ mod tests {
             requests: Some(sender),
             ..Default::default()
         };
-        assert_eq!(media.activate("search:pause:spotify"), Effect::Hide);
-        assert_eq!(media.activate("mode:play-pause:spotify"), Effect::Stay);
-        assert_eq!(media.activate("mode:next:spotify"), Effect::Stay);
-        assert_eq!(media.activate("mode:shuffle:spotify"), Effect::Stay);
+        let mut run = |key, action| media.run_action(key, action);
+        assert_eq!(run("search:pause:spotify", "pause"), Effect::Hide);
+        assert_eq!(run("mode:play-pause:spotify", "play-pause"), Effect::Stay);
+        assert_eq!(run("mode:next:spotify", "next"), Effect::Stay);
+        assert_eq!(run("mode:shuffle:spotify", "shuffle"), Effect::Stay);
+        assert_eq!(run("mode:next:spotify", "stop"), Effect::Stay);
+        assert_eq!(run("search:next:spotify", "previous"), Effect::Hide);
+        assert_eq!(run("mode:switch:firefox.instance123", "next"), Effect::Stay);
         assert_eq!(
-            media.activate("mode:switch:firefox.instance123"),
+            run("mode:switch:firefox.instance123", "switch"),
             Effect::Stay
         );
+        assert_eq!(run("search:switch:spotify", "switch"), Effect::Hide);
+        assert_eq!(run("search:pause:spotify", "play-pause"), Effect::Hide);
+        assert_eq!(run("mode:next:spotify", "unknown"), Effect::Stay);
         assert_eq!(media.activate("mode:noop"), Effect::Stay);
-        assert_eq!(media.activate("search:switch:spotify"), Effect::Hide);
         media.shown();
 
         let backend = FakeMpris::default();
         let mut controller = Controller::default();
-        for _ in 0..5 {
+        for _ in 0..8 {
             let Request::Action(command, name) = receiver.try_recv().unwrap() else {
                 panic!("expected an action");
             };
             controller.perform(&backend, command, name);
         }
+        let sent = |command, name: &str| (name.to_owned(), command);
         assert_eq!(
             *backend.commands.borrow(),
             [
-                Command::Pause,
-                Command::PlayPause,
-                Command::Next,
-                Command::Shuffle
+                sent(Command::Pause, "spotify"),
+                sent(Command::PlayPause, "spotify"),
+                sent(Command::Next, "spotify"),
+                sent(Command::Shuffle, "spotify"),
+                sent(Command::Stop, "spotify"),
+                sent(Command::Previous, "spotify"),
+                sent(Command::Next, "firefox.instance123"),
             ]
-            .map(|command| ("spotify".to_owned(), command))
         );
         assert_eq!(controller.selected.as_deref(), Some("firefox.instance123"));
         assert_eq!(receiver.try_recv(), Ok(Request::Refresh));

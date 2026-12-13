@@ -3,12 +3,17 @@ mod bluez;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 
 const POWER: &str = "power";
+const TOGGLE: &str = "toggle";
+const FORGET: &str = "forget";
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Forget runs only when it is chosen a second time, inside this window after the first.
+const FORGET_DELAY: Duration = Duration::from_millis(300);
+const FORGET_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Device {
@@ -26,16 +31,19 @@ struct Snapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Action {
+struct Operation {
     adapter: String,
     key: String,
     target: bool,
     power_on_first: bool,
+    forget: bool,
 }
 
-impl Action {
+impl Operation {
     fn settled(&self, snapshot: &Snapshot) -> bool {
-        if self.key == POWER {
+        if self.forget {
+            !snapshot.devices.contains_key(&self.key)
+        } else if self.key == POWER {
             snapshot.adapter.as_deref() == Some(&self.adapter) && snapshot.powered == self.target
         } else {
             snapshot.devices.get(&self.key).is_some_and(|d| d.connected) == self.target
@@ -43,6 +51,9 @@ impl Action {
     }
 
     fn execute<B: Commands>(&self, bus: &B) -> Result<(), B::Error> {
+        if self.forget {
+            return bus.remove_device(&self.adapter, &self.key);
+        }
         if self.key == POWER {
             return bus.set_power(&self.adapter, self.target);
         }
@@ -58,13 +69,23 @@ trait Commands {
 
     fn set_power(&self, adapter: &str, powered: bool) -> Result<(), Self::Error>;
     fn set_connected(&self, device: &str, connected: bool) -> Result<(), Self::Error>;
+    fn remove_device(&self, adapter: &str, device: &str) -> Result<(), Self::Error>;
+}
+
+enum Forget {
+    Ignored,
+    Armed,
+    Run(Operation),
 }
 
 #[derive(Default)]
 struct State {
     snapshot: Snapshot,
-    pending: Option<Action>,
+    pending: Option<Operation>,
     failed: HashSet<String>,
+    /// The device whose Forget was chosen once, and when.
+    forget_armed: Option<(String, Instant)>,
+    last_query: Option<(String, bool)>,
 }
 
 impl State {
@@ -78,7 +99,8 @@ impl State {
         true
     }
 
-    fn begin(&mut self, key: &str) -> Option<Action> {
+    fn begin(&mut self, key: &str) -> Option<Operation> {
+        self.forget_armed = None;
         if self.pending.is_some() {
             return None;
         }
@@ -88,19 +110,79 @@ impl State {
         } else {
             !self.snapshot.devices.get(key)?.connected
         };
-        let action = Action {
+        let action = Operation {
             adapter,
             key: key.to_owned(),
             target,
             power_on_first: key != POWER && target && !self.snapshot.powered,
+            forget: false,
         };
         self.failed.remove(key);
         self.pending = Some(action.clone());
         Some(action)
     }
 
-    fn finish(&mut self, action: Action) {
+    /// The first call for a device only arms; a second one inside the window removes it.
+    fn forget(&mut self, key: &str, now: Instant) -> Forget {
+        if self.pending.is_some() || !self.snapshot.devices.contains_key(key) {
+            self.forget_armed = None;
+            return Forget::Ignored;
+        }
+        let Some(adapter) = self.snapshot.adapter.clone() else {
+            return Forget::Ignored;
+        };
+        let armed_for = self
+            .forget_armed
+            .as_ref()
+            .filter(|(armed, _)| armed == key)
+            .map(|(_, at)| now.duration_since(*at));
+        match armed_for {
+            Some(elapsed) if elapsed < FORGET_DELAY => Forget::Ignored,
+            Some(elapsed) if elapsed <= FORGET_WINDOW => {
+                self.forget_armed = None;
+                let action = Operation {
+                    adapter,
+                    key: key.to_owned(),
+                    target: false,
+                    power_on_first: false,
+                    forget: true,
+                };
+                self.pending = Some(action.clone());
+                Forget::Run(action)
+            }
+            _ => {
+                self.forget_armed = Some((key.to_owned(), now));
+                Forget::Armed
+            }
+        }
+    }
+
+    /// Drops an armed Forget once its window has passed.
+    fn expire_forget(&mut self, now: Instant) -> bool {
+        let expired = self
+            .forget_armed
+            .as_ref()
+            .is_some_and(|(_, at)| now.duration_since(*at) > FORGET_WINDOW);
+        if expired {
+            self.forget_armed = None;
+        }
+        expired
+    }
+
+    fn query_changed(&mut self, query: &str, mode: bool) {
+        if self
+            .last_query
+            .as_ref()
+            .is_some_and(|(last, last_mode)| last != query || *last_mode != mode)
+        {
+            self.forget_armed = None;
+        }
+        self.last_query = Some((query.to_owned(), mode));
+    }
+
+    fn finish(&mut self, action: Operation) {
         if action.key != POWER
+            && !action.forget
             && action.target
             && !action.settled(&self.snapshot)
             && self.snapshot.devices.contains_key(&action.key)
@@ -120,7 +202,7 @@ impl State {
             rows.push(
                 Item::new(POWER, "Bluetooth")
                     .detail(if on { "On" } else { "Off" })
-                    .action(if on { "Turn off" } else { "Turn on" })
+                    .add_action(Action::new(TOGGLE, if on { "Turn off" } else { "Turn on" }))
                     .icon("bluetooth"),
             );
         }
@@ -142,9 +224,16 @@ impl State {
 
     fn device_row(&self, path: &str, device: &Device) -> Item {
         let pending = self.pending.as_ref().filter(|action| action.key == path);
+        let armed = pending.is_none()
+            && self
+                .forget_armed
+                .as_ref()
+                .is_some_and(|(armed, _)| armed == path);
         let detail = match pending {
+            Some(action) if action.forget => "Forgetting…".into(),
             Some(action) if action.target => "Connecting…".into(),
             Some(_) => "Disconnecting…".into(),
+            None if armed => "Choose Forget again to remove this device".into(),
             None if device.connected => device.battery.map_or_else(
                 || "Connected".into(),
                 |battery| format!("Connected · {battery}%"),
@@ -155,7 +244,18 @@ impl State {
         let disconnect = pending.map_or(device.connected, |action| !action.target);
         Item::new(path, &device.title)
             .detail(detail)
-            .action(if disconnect { "Disconnect" } else { "Connect" })
+            .add_action(Action::new(
+                TOGGLE,
+                if disconnect { "Disconnect" } else { "Connect" },
+            ))
+            .add_action(Action::new(
+                FORGET,
+                if armed {
+                    "Confirm forget"
+                } else {
+                    "Forget device"
+                },
+            ))
             .icon(device.icon)
     }
 }
@@ -174,7 +274,7 @@ impl Shared {
         }
     }
 
-    fn act(&self, action: Action, handle: Handle) {
+    fn act(&self, action: Operation, handle: Handle) {
         handle.changed();
         if let Err(error) = bluez::command_bus().and_then(|bus| action.execute(&bus)) {
             eprintln!("flint-ext-bluetooth: action failed: {error}");
@@ -210,17 +310,43 @@ impl Extension for Bluetooth {
     }
 
     fn query(&mut self, query: &str, mode: bool) -> Vec<Item> {
-        self.shared.state.lock().unwrap().rows(query, mode)
+        let mut state = self.shared.state.lock().unwrap();
+        state.query_changed(query, mode);
+        state.rows(query, mode)
     }
 
-    fn activate(&mut self, key: &str) -> Effect {
-        if let Some(handle) = self.handle.clone()
-            && let Some(action) = self.shared.state.lock().unwrap().begin(key)
-        {
-            let shared = Arc::clone(&self.shared);
-            thread::spawn(move || shared.act(action, handle));
+    fn run_action(&mut self, key: &str, action: &str) -> Effect {
+        let Some(handle) = self.handle.clone() else {
+            return Effect::Stay;
+        };
+        let shared = Arc::clone(&self.shared);
+        let mut state = self.shared.state.lock().unwrap();
+        let operation = match action {
+            TOGGLE => state.begin(key),
+            FORGET if key != POWER => match state.forget(key, Instant::now()) {
+                Forget::Run(operation) => Some(operation),
+                Forget::Armed => {
+                    thread::spawn(move || {
+                        thread::sleep(FORGET_WINDOW + Duration::from_millis(50));
+                        if shared.state.lock().unwrap().expire_forget(Instant::now()) {
+                            handle.changed();
+                        }
+                    });
+                    return Effect::Stay;
+                }
+                Forget::Ignored => None,
+            },
+            _ => None,
+        };
+        drop(state);
+        if let Some(operation) = operation {
+            thread::spawn(move || shared.act(operation, handle));
         }
         Effect::Stay
+    }
+
+    fn shown(&mut self) {
+        self.shared.state.lock().unwrap().forget_armed = None;
     }
 }
 
@@ -239,6 +365,7 @@ mod tests {
     enum Call {
         Power(String, bool),
         Connect(String, bool),
+        Remove(String, String),
     }
 
     #[derive(Default)]
@@ -266,6 +393,20 @@ mod tests {
             }
             Ok(())
         }
+
+        fn remove_device(&self, adapter: &str, device: &str) -> Result<(), Self::Error> {
+            self.calls
+                .borrow_mut()
+                .push(Call::Remove(adapter.into(), device.into()));
+            Ok(())
+        }
+    }
+
+    fn labels(row: &Item) -> Vec<(&str, &str)> {
+        row.actions
+            .iter()
+            .map(|action| (action.id.as_str(), action.label.as_str()))
+            .collect()
     }
 
     fn row(state: &State, key: &str) -> Item {
@@ -284,17 +425,19 @@ mod tests {
         let rows = state.rows("", true);
         let summary: Vec<_> = rows
             .iter()
-            .map(|r| (r.key.as_str(), r.detail.as_str(), r.action.as_deref()))
+            .map(|r| (r.key.as_str(), r.detail.as_str(), labels(r)))
             .collect();
+        let forget = (FORGET, "Forget device");
         assert_eq!(
             summary,
             [
-                (POWER, "On", Some("Turn off")),
-                (MAX, "Connected · 80%", Some("Disconnect")),
-                (MOUSE, "Connected", Some("Disconnect")),
-                (PRO, "Not connected", Some("Connect")),
+                (POWER, "On", vec![(TOGGLE, "Turn off")]),
+                (MAX, "Connected · 80%", vec![(TOGGLE, "Disconnect"), forget]),
+                (MOUSE, "Connected", vec![(TOGGLE, "Disconnect"), forget]),
+                (PRO, "Not connected", vec![(TOGGLE, "Connect"), forget]),
             ]
         );
+        assert!(rows.iter().all(|r| r.action.is_none() && !r.confirm));
         assert_eq!(
             state.rows("aIrPoDs", true),
             [rows[1].clone(), rows[3].clone()]
@@ -309,7 +452,7 @@ mod tests {
     fn connect_powers_on_first_and_waits_for_live_state() {
         let mut state = State::default();
         state.replace(fixture(false));
-        assert_eq!(row(&state, POWER).action.as_deref(), Some("Turn on"));
+        assert_eq!(labels(&row(&state, POWER)), [(TOGGLE, "Turn on")]);
         let action = state.begin(PRO).unwrap();
         let bus = FakeBus::default();
         assert_eq!(row(&state, PRO).detail, "Connecting…");
@@ -378,5 +521,71 @@ mod tests {
         assert_eq!(row(&state, PRO).detail, "Failed to connect");
         state.begin(PRO).unwrap();
         assert_eq!(row(&state, PRO).detail, "Connecting…");
+    }
+
+    #[test]
+    fn forget_needs_a_second_choice_inside_the_window() {
+        let mut state = State::default();
+        state.replace(fixture(true));
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+
+        assert!(matches!(state.forget(POWER, start), Forget::Ignored));
+        assert!(matches!(
+            state.forget("/org/bluez/gone", start),
+            Forget::Ignored
+        ));
+        assert!(matches!(state.forget(PRO, start), Forget::Armed));
+        assert_eq!(
+            row(&state, PRO).detail,
+            "Choose Forget again to remove this device"
+        );
+        assert_eq!(
+            labels(&row(&state, PRO)),
+            [(TOGGLE, "Connect"), (FORGET, "Confirm forget")]
+        );
+        assert_eq!(labels(&row(&state, MAX))[1], (FORGET, "Forget device"));
+
+        // A repeated key press right after the first one does not confirm.
+        assert!(matches!(state.forget(PRO, after(299)), Forget::Ignored));
+        // Too late: this arms again instead of removing.
+        assert!(!state.expire_forget(after(10_000)));
+        assert!(matches!(state.forget(PRO, after(10_001)), Forget::Armed));
+        assert!(state.expire_forget(after(20_002)));
+        assert_eq!(row(&state, PRO).detail, "Not connected");
+        // Another device, another query, or Enter each drop the armed state.
+        assert!(matches!(state.forget(PRO, after(21_000)), Forget::Armed));
+        assert!(matches!(state.forget(MAX, after(22_000)), Forget::Armed));
+        assert!(matches!(state.forget(PRO, after(23_000)), Forget::Armed));
+        state.query_changed("", true);
+        state.query_changed("", true);
+        assert!(state.forget_armed.is_some());
+        state.query_changed("air", true);
+        assert!(matches!(state.forget(PRO, after(24_000)), Forget::Armed));
+        let toggle = state.begin(MOUSE).unwrap();
+        assert!(state.forget_armed.is_none());
+        assert!(matches!(state.forget(PRO, after(25_000)), Forget::Ignored));
+        state.finish(toggle);
+
+        assert!(matches!(state.forget(PRO, after(26_000)), Forget::Armed));
+        let Forget::Run(operation) = state.forget(PRO, after(27_000)) else {
+            panic!("the second choice should remove the device");
+        };
+        assert_eq!(row(&state, PRO).detail, "Forgetting…");
+        assert!(state.begin(PRO).is_none());
+        let bus = FakeBus::default();
+        operation.execute(&bus).unwrap();
+        assert_eq!(
+            bus.calls.into_inner(),
+            [Call::Remove("/org/bluez/hci0".into(), PRO.into())]
+        );
+        assert!(!operation.settled(&state.snapshot));
+        let mut removed = fixture(true);
+        removed.devices.remove(PRO);
+        state.replace(removed);
+        assert!(operation.settled(&state.snapshot));
+        state.finish(operation);
+        assert!(state.pending.is_none() && state.failed.is_empty());
+        assert!(state.rows("", true).iter().all(|row| row.key != PRO));
     }
 }

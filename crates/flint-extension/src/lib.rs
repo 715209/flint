@@ -5,6 +5,8 @@
 //! [`Handle::changed`] so Flint asks for the current query again.
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -190,6 +192,20 @@ pub trait Extension: Send + 'static {
         Effect::Stay
     }
     fn shown(&mut self) {}
+}
+
+/// Opens `url` with `xdg-open` and waits for it to exit, so call it off the query thread.
+pub fn open_url(url: &str) {
+    let child = Command::new("xdg-open")
+        .arg(url)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(error) = child.and_then(|mut child| child.wait()) {
+        eprintln!("flint-extension: xdg-open failed: {error}");
+    }
 }
 
 pub fn run<E: Extension>(ext: E) {
