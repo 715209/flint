@@ -37,6 +37,7 @@ const MIME_PNG: &str = "image/png";
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_SEARCH_BYTES: usize = 4096;
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -102,6 +103,8 @@ struct Store {
     next_id: u64,
     /// Cached image thumbnails and color swatches, keyed by entry id.
     icons: HashMap<u64, iced_image::Handle>,
+    /// Cached first `MAX_SEARCH_BYTES` (on a char boundary) of each text entry for fast filtering.
+    search_prefixes: HashMap<u64, String>,
 }
 
 impl Store {
@@ -113,12 +116,15 @@ impl Store {
             .unwrap_or_default();
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
         let mut icons = HashMap::new();
+        let mut search_prefixes = HashMap::new();
         for entry in &entries {
-            if entry.kind == EntryKind::Color
-                && let Some(text) = entry.text.as_deref()
-                && let Some(handle) = color_swatch(text)
-            {
-                icons.insert(entry.id, handle);
+            if let Some(text) = entry.text.as_deref() {
+                search_prefixes.insert(entry.id, search_prefix(text));
+                if entry.kind == EntryKind::Color
+                    && let Some(handle) = color_swatch(text)
+                {
+                    icons.insert(entry.id, handle);
+                }
             }
         }
         Self {
@@ -126,6 +132,7 @@ impl Store {
             entries,
             next_id,
             icons,
+            search_prefixes,
         }
     }
 
@@ -145,6 +152,7 @@ impl Store {
             let kind = detect_text_kind(&text);
             let id = self.next_id;
             self.next_id += 1;
+            self.search_prefixes.insert(id, search_prefix(&text));
             if kind == EntryKind::Color
                 && let Some(handle) = color_swatch(&text)
             {
@@ -239,6 +247,7 @@ impl Store {
         let mut files = Vec::new();
         for entry in evicted {
             self.icons.remove(&entry.id);
+            self.search_prefixes.remove(&entry.id);
             if let Some(meta) = entry.image {
                 files.push(meta.file);
             }
@@ -291,6 +300,7 @@ impl ClipboardHistory {
                 entries: Vec::new(),
                 next_id: 1,
                 icons: HashMap::new(),
+                search_prefixes: HashMap::new(),
             }
         }));
         let mut provider = Self {
@@ -363,11 +373,6 @@ impl ClipboardHistory {
 }
 
 impl Provider for ClipboardHistory {
-    fn shown(&mut self) {
-        let cfg = Config::load().clipboard;
-        self.sync_config(&cfg);
-    }
-
     fn search(&mut self, query: &str, cx: &Context) -> Vec<Item> {
         self.sync_config(&cx.config.clipboard);
         if !cx.config.clipboard.enabled || query.trim().is_empty() {
@@ -410,14 +415,20 @@ impl Provider for ClipboardHistory {
             .entries
             .iter()
             .filter_map(|entry| {
-                let title = entry.title();
+                let prefix = store.search_prefixes.get(&entry.id).map(String::as_str);
+                let title = match entry.kind {
+                    EntryKind::Image => entry.title(),
+                    EntryKind::Text | EntryKind::Link | EntryKind::Color => {
+                        collapse_first_line(prefix.unwrap_or(""))
+                    }
+                };
                 let highlight = match &mut matcher {
                     None => Vec::new(),
                     Some(m) => {
                         if let Some(hit) = m.score(&title) {
                             hit.indices
-                        } else if let Some(full) = entry.text.as_deref()
-                            && m.score(full).is_some()
+                        } else if let Some(prefix) = prefix
+                            && m.score(prefix).is_some()
                         {
                             Vec::new()
                         } else {
@@ -533,6 +544,17 @@ fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
         8 => Some([byte(0)?, byte(2)?, byte(4)?, byte(6)?]),
         _ => None,
     }
+}
+
+fn search_prefix(text: &str) -> String {
+    if text.len() <= MAX_SEARCH_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_SEARCH_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 fn collapse_first_line(text: &str) -> String {
@@ -1324,6 +1346,44 @@ mod tests {
         };
         assert!(provider.search("clip", &disabled_cx).is_empty());
         assert!(provider.mode().is_none());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn large_entry_search_is_capped_to_prefix() {
+        let dir = temp_dir("large");
+        let mut store = Store::load(Some(dir.clone()));
+        let now = unix_now();
+
+        // Multi-byte UTF-8 chars straddling the 4 KiB boundary, plus a tail token past 4 KiB.
+        let mut big = String::from("header line\nnear_needle ");
+        big.push_str(&"é".repeat(2500)); // 5000 bytes, well past MAX_SEARCH_BYTES
+        big.push_str("\nfar_tail_needle");
+        assert!(store.record_text(big.clone(), 10, now));
+
+        let prefix = &store.search_prefixes[&store.entries[0].id];
+        assert!(prefix.len() <= MAX_SEARCH_BYTES);
+        assert_eq!(store.entries[0].text.as_deref(), Some(big.as_str()));
+
+        let mut provider = ClipboardHistory {
+            enabled: Arc::new(AtomicBool::new(true)),
+            watcher_started: true,
+            notify: Notify::new(),
+            store: Arc::new(Mutex::new(store)),
+            max_entries: Arc::new(AtomicUsize::new(10)),
+            icon: svg::Handle::from_memory(
+                include_bytes!("../../assets/icons/clipboard.svg").as_slice(),
+            ),
+        };
+        let config = Config::default();
+        let cx = Context {
+            config: &config,
+            compositor: None,
+        };
+
+        assert_eq!(provider.list("near_needle", &cx).len(), 1);
+        assert!(provider.list("far_tail_needle", &cx).is_empty());
 
         fs::remove_dir_all(dir).unwrap();
     }
