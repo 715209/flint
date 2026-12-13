@@ -5,8 +5,6 @@ edition = "2024"
 
 [dependencies]
 dirs = "7.0.0"
-freedesktop-desktop-entry = "0.8.4"
-freedesktop-icons = "0.4.0"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "thread-pool", "advanced", "wayland"] }
 iced_layershell = "0.19"
 libc = "0.2"
@@ -17,3 +15,4 @@ resvg = "0.45"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
+freedesktop-icons = "0.4.0"
