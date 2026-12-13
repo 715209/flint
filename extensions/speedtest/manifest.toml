@@ -1,0 +1,5 @@
+name = "speedtest"
+title = "Speed Test"
+exec = ["flint-ext-speedtest"]
+search = true
+mode = true

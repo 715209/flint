@@ -333,6 +333,13 @@ lists them as new devices; Enter on one pairs it, trusts it and connects.
 
 Requires BlueZ on the system bus. There are no `[extensions.bluetooth]` settings.
 
+### Speed test
+
+Type `speed` and press Enter, or open the mode with `flint show speedtest`. It measures
+against Cloudflare's speed endpoints and fills in ping, download and upload as it goes.
+**Copy Results** copies the summary, **Run Again** measures again. It needs no account or
+binary beyond the bundled extension, and has no settings.
+
 ### Power
 
 Search for `lock`, `sleep`, `log out`, `restart`, `power off`, or
