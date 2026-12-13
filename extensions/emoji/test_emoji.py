@@ -40,6 +40,16 @@ class EmojiTest(unittest.TestCase):
                 rows = self.extension.on_query(query, True)
                 self.assertIn(character, [row["key"] for row in rows])
 
+    def test_symbol_only_query_matches_character_instead_of_listing_defaults(self):
+        for query, mode, expected in (
+            ("±", True, ["±"]), (":±", False, ["±"]), ("→", True, ["→"]),
+            (":??", False, []),
+        ):
+            with self.subTest(query=query):
+                rows = self.extension.on_query(query, mode)
+                self.assertEqual([row["key"] for row in rows], expected)
+        self.assertEqual(len(self.extension.on_query(":", False)), 8)
+
     def test_mode_cap(self):
         rows = self.extension.on_query("", True)
         self.assertEqual(len(rows), 50)
