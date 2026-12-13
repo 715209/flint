@@ -11,8 +11,8 @@ use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::screenshot::Kind;
 
-pub(crate) mod clipboard_history;
 pub(crate) mod calc;
+pub(crate) mod clipboard_history;
 pub(crate) mod dmenu;
 pub(crate) mod screenshot;
 
