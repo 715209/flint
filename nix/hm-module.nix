@@ -57,6 +57,8 @@ in
       Service = {
         ExecStart = "${lib.getExe cfg.package} daemon";
         Restart = "on-failure";
+        # Launched apps stay in this unit's cgroup; do not kill them with the daemon.
+        KillMode = "process";
       };
       Install.WantedBy = [ "graphical-session.target" ];
     };
