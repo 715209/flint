@@ -1658,7 +1658,7 @@ impl Flint {
                         .align_y(Alignment::Center)
                         .style(move |_| container::Style {
                             background: selected.then_some(Background::Color(p.selected)),
-                            border: border::rounded(7),
+                            border: border::rounded(ROW_RADIUS),
                             ..Default::default()
                         }),
                     )
