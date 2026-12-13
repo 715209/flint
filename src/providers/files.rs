@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 
 use iced::widget::svg;
 
+use crate::apps::{self, AppIndex};
 use crate::config::FilesConfig;
 use crate::history::History;
 use crate::results::words_start_with;
 use crate::search::Matcher;
 
-use super::{Action, Context, Effect, Icon, Item, Layout, MAX_MODE_ROWS, Mode, Notify, Provider};
+use super::{
+    Action, Choice, Context, Effect, Icon, Item, Layout, MAX_MODE_ROWS, Mode, Notify, Provider,
+};
 
 const MODE: &str = "files";
 /// The index is rebuilt when the launcher is shown and it is older than this.
@@ -29,6 +32,7 @@ const OPEN: &str = "open";
 const BROWSE: &str = "browse";
 const REVEAL: &str = "reveal";
 const COPY: &str = "copy";
+const OPEN_WITH: &str = "open-with";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
@@ -165,12 +169,14 @@ impl Files {
             actions: if dir {
                 vec![
                     Action::new(OPEN, "Open"),
+                    Action::new(OPEN_WITH, "Open With…").target("Application"),
                     Action::new(BROWSE, "Browse"),
                     Action::new(COPY, "Copy Path"),
                 ]
             } else {
                 vec![
                     Action::new(OPEN, "Open"),
+                    Action::new(OPEN_WITH, "Open With…").target("Application"),
                     Action::new(REVEAL, "Show in Folder"),
                     Action::new(COPY, "Copy Path"),
                 ]
@@ -372,6 +378,44 @@ impl Provider for Files {
         Effect::Hide
     }
 
+    fn targets(&mut self, key: &str, action: &str, _cx: &Context) -> Vec<Choice> {
+        if action != OPEN_WITH {
+            return Vec::new();
+        }
+        openers(&apps::current(), key, Path::new(key).is_dir())
+    }
+
+    fn activate_on(&mut self, key: &str, action: &str, target: &str, cx: &Context) -> Effect {
+        if action != OPEN_WITH {
+            return self.activate(key, action, cx);
+        }
+        let index = apps::current();
+        let Some(app) = index.apps.iter().find(|app| app.id == target) else {
+            return Effect::Stay;
+        };
+        match apps::launch_with_file(app, key, cx.config) {
+            Ok(()) => self.history.record(key),
+            Err(e) => eprintln!("flint: cannot open {key} with {}: {e}", app.id),
+        }
+        Effect::Hide
+    }
+
+    fn choices(&mut self, kind: &str, query: &str, cx: &Context) -> Option<Vec<Choice>> {
+        if kind != "File" || !self.config.enabled {
+            return None;
+        }
+        let items = self.list(query, cx).into_iter();
+        Some(
+            items
+                .map(|item| Choice {
+                    key: item.key,
+                    title: item.title,
+                    detail: item.detail,
+                })
+                .collect(),
+        )
+    }
+
     fn shown(&mut self) {
         let stale = {
             let index = self.index.lock().expect("file index lock poisoned");
@@ -381,6 +425,18 @@ impl Provider for Files {
             self.rescan();
         }
     }
+}
+
+/// The apps `path` can be opened with as targets, the ones that name its type first.
+fn openers(index: &AppIndex, path: &str, dir: bool) -> Vec<Choice> {
+    let apps = index.openers(path, dir).into_iter();
+    apps.map(|i| &index.apps[i])
+        .map(|app| Choice {
+            key: app.id.clone(),
+            title: app.name.clone(),
+            detail: app.generic_name.clone().unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// Whether `query` names a place rather than something to search for.
@@ -492,7 +548,7 @@ fn reveal(path: String) {
                 "--dest=org.freedesktop.FileManager1",
                 "/org/freedesktop/FileManager1",
                 "org.freedesktop.FileManager1.ShowItems",
-                &format!("array:string:{}", file_uri(&path)),
+                &format!("array:string:{}", apps::file_uri(&path)),
                 "string:",
             ])
             .stdout(std::process::Stdio::null())
@@ -503,19 +559,6 @@ fn reveal(path: String) {
             open(parent);
         }
     });
-}
-
-fn file_uri(path: &str) -> String {
-    let mut uri = String::from("file://");
-    for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                uri.push(byte as char);
-            }
-            _ => uri.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    uri
 }
 
 #[cfg(test)]
@@ -682,6 +725,6 @@ mod tests {
         assert_eq!(shorten("/home/u/a", "/home/u"), "~/a");
         assert_eq!(shorten("/home/user2/a", "/home/u"), "/home/user2/a");
         assert!(is_path("~/x") && is_path("/") && !is_path("~x") && !is_path("a/b"));
-        assert_eq!(file_uri("/a b/é.txt"), "file:///a%20b/%C3%A9.txt");
+        assert_eq!(apps::file_uri("/a b/é.txt"), "file:///a%20b/%C3%A9.txt");
     }
 }

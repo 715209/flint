@@ -89,6 +89,16 @@ An action that ends in "…" needs one more thing, such as the workspace to move
 Enter or Tab on it opens a third tile with the choices listed below; type to filter, Enter runs
 the action, and Escape goes back to the action.
 
+What a result can do besides Enter:
+
+- **Apps** list the actions their desktop file declares, such as Firefox's **New Window** and
+  **New Private Window**. An app that takes files also has **Open File…**: pick the file from
+  the file index, the ones you opened lately first.
+- **Windows** have **Focus**, **Close**, **Move to Workspace…**, **Move to Monitor…**,
+  **Toggle Fullscreen**, **Toggle Maximized**, **Toggle Floating** and **Screenshot**.
+- **Files** have **Open With…**: the apps that declare the file's type come first, and any
+  other app that takes files is reachable by typing its name.
+
 ### Pick from stdin (dmenu)
 
 Replace `dmenu` or `fuzzel --dmenu` in a script with `flint dmenu [-p TEXT]`.
@@ -161,8 +171,8 @@ file and folder names, and the folders on the way: `taxes summary` finds
   words each start a word of the name.
 - A query starting with `/` or `~/` browses that folder instead, in the main search as well;
   what follows the last slash filters it. **Browse** on a folder steps into it.
-- Enter opens with the default application. The other actions are **Show in Folder** and
-  **Copy Path**.
+- Enter opens with the default application. The other actions are **Open With…**,
+  **Show in Folder** and **Copy Path**.
 - The folders in `roots` are indexed in memory at startup and again when the launcher is shown
   and the index is over a minute old. Hidden and git-ignored entries are skipped, as are the
   names in `exclude`. Configure `[files]` (`enabled`, `roots`, `exclude`) in `config.toml`.

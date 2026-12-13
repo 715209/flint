@@ -250,7 +250,9 @@ mod tests {
                 icon: None,
                 exec: vec!["true".into()],
                 terminal: false,
+                ..App::default()
             }],
+            ..AppIndex::default()
         };
         let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(Calculator::new())];
         let rows = rank(

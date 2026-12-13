@@ -207,6 +207,13 @@ pub trait Provider: Send {
         Vec::new()
     }
 
+    /// What this provider has of `kind` (an [`Action::target`], e.g. "File") for `query`,
+    /// as targets for rows that are not its own; `None` when it has no such thing. Called
+    /// on every keystroke: must not block.
+    fn choices(&mut self, _kind: &str, _query: &str, _cx: &Context) -> Option<Vec<Choice>> {
+        None
+    }
+
     /// Runs `action` on a row with the picked [`Choice::key`]. Must not block.
     fn activate_on(&mut self, key: &str, action: &str, _target: &str, cx: &Context) -> Effect {
         self.activate(key, action, cx)

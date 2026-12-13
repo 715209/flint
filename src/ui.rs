@@ -28,7 +28,7 @@ use iced_exwlshell::to_layer_message;
 
 use crate::apps::{self, AppIndex};
 use crate::capture::{self, Shot};
-use crate::compositor::{self, Compositor, WindowInfo};
+use crate::compositor::{self, Compositor, WindowInfo, WindowState};
 use crate::config::Config;
 use crate::grid::{GRID_GAP, GridMetrics, LIST_PADDING, ROW_HEIGHT, grid_metrics};
 use crate::history::History;
@@ -37,7 +37,7 @@ use crate::providers::dmenu::{self, Dmenu};
 use crate::providers::{
     self, Action, Choice, Context, Effect, Icon, Layout, Notify, Provider, Shortcut,
 };
-use crate::results::{self, MOVE_TO_WORKSPACE, Row, Target};
+use crate::results::{self, MOVE_TO_MONITOR, MOVE_TO_WORKSPACE, OPEN_FILE, Row, Target};
 use crate::screenshot::{self, Kind};
 use crate::search::Matcher;
 use crate::selector::{self, Selector};
@@ -235,6 +235,9 @@ struct Aim {
     /// The [`Action::id`] to run once a target is picked.
     action: &'static str,
     choices: Vec<Choice>,
+    /// The provider that supplies `choices` anew for what is typed, instead of them
+    /// being filtered here.
+    supplier: Option<usize>,
     /// Filter typed into the target tile.
     query: String,
     selected: usize,
@@ -437,6 +440,7 @@ impl Flint {
                 Task::none()
             }
             Message::Indexed(index) => {
+                apps::set_current(Arc::clone(&index));
                 self.index = index;
                 if self.window.is_some() {
                     self.refresh();
@@ -449,6 +453,7 @@ impl Flint {
                     aim.query = query;
                     aim.selected = 0;
                 }
+                self.supply_choices();
                 Task::none()
             }
             Message::Query(query) if self.pane == Pane::Action => {
@@ -908,18 +913,34 @@ impl Flint {
         match row.target.clone() {
             Target::App(i) => {
                 let app = &self.index.apps[i];
-                match apps::launch(app, &self.config) {
+                let launched = match action {
+                    "open" => apps::launch(app, &self.config),
+                    action => apps::launch_action(app, action, &self.config),
+                };
+                match launched {
                     Ok(()) => {
                         self.history.record(&app.id);
                         self.usage.record(&row_id, &self.query);
+                        if picked {
+                            self.usage.choose(&row_id, action);
+                        }
                     }
                     Err(e) => eprintln!("flint: failed to launch {}: {e}", app.id),
                 }
             }
             Target::Window(id) => {
                 if let Some(compositor) = &self.compositor {
+                    let toggle = |state| {
+                        compositor
+                            .toggle(id, state)
+                            .and_then(|()| compositor.focus(id))
+                    };
                     let result = match action {
                         "close" => compositor.close(id),
+                        "screenshot" => compositor.screenshot_window(id),
+                        "fullscreen" => toggle(WindowState::Fullscreen),
+                        "maximize" => toggle(WindowState::Maximized),
+                        "floating" => toggle(WindowState::Floating),
                         _ => compositor.focus(id),
                     };
                     match result {
@@ -968,12 +989,33 @@ impl Flint {
             return Task::none();
         };
         match row.target.clone() {
-            Target::App(_) => Task::none(),
+            Target::App(i) => {
+                if action != OPEN_FILE {
+                    return Task::none();
+                }
+                let (app, row_id) = (&self.index.apps[i], row.id.clone());
+                match apps::launch_with_file(app, &target, &self.config) {
+                    Ok(()) => {
+                        self.history.record(&app.id);
+                        self.usage.record(&row_id, &self.query);
+                        self.usage.choose(&row_id, action);
+                    }
+                    Err(e) => eprintln!("flint: failed to launch {}: {e}", app.id),
+                }
+                self.hide()
+            }
             Target::Window(id) => {
-                if let (Some(compositor), MOVE_TO_WORKSPACE, Ok(workspace)) =
-                    (&self.compositor, action, target.parse())
-                {
-                    match compositor.move_to_workspace(id, workspace) {
+                if let Some(compositor) = &self.compositor {
+                    let moved = match (action, target.parse()) {
+                        (MOVE_TO_WORKSPACE, Ok(workspace)) => {
+                            compositor.move_to_workspace(id, workspace)
+                        }
+                        (MOVE_TO_MONITOR, _) => compositor
+                            .move_to_output(id, &target)
+                            .and_then(|()| compositor.focus(id)),
+                        _ => return Task::none(),
+                    };
+                    match moved {
                         Ok(()) => {
                             let row_id = row.id.clone();
                             self.used_window(id, &row_id);
@@ -1034,19 +1076,44 @@ impl Flint {
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
+        let mut supplier = None;
         let choices = match row.target.clone() {
-            Target::App(_) => Vec::new(),
-            Target::Window(_) => self
-                .compositor
-                .iter()
-                .filter(|_| action == MOVE_TO_WORKSPACE)
-                .flat_map(|compositor| compositor.workspaces())
-                .map(|workspace| Choice {
-                    key: workspace.id.to_string(),
-                    title: workspace.label,
-                    detail: workspace.output,
-                })
-                .collect(),
+            Target::App(_) => {
+                let kind = row.actions.iter().find(|a| a.id == action);
+                let kind = kind.and_then(|a| a.target).unwrap_or_default();
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let supplied = self
+                    .providers
+                    .iter_mut()
+                    .enumerate()
+                    .find_map(|(i, provider)| Some((i, provider.choices(kind, "", &cx)?)));
+                supplier = supplied.as_ref().map(|(i, _)| *i);
+                supplied.map_or_else(Vec::new, |(_, choices)| choices)
+            }
+            Target::Window(_) => match (&self.compositor, action) {
+                (Some(compositor), MOVE_TO_WORKSPACE) => compositor
+                    .workspaces()
+                    .into_iter()
+                    .map(|workspace| Choice {
+                        key: workspace.id.to_string(),
+                        title: workspace.label,
+                        detail: workspace.output,
+                    })
+                    .collect(),
+                (Some(compositor), MOVE_TO_MONITOR) => compositor
+                    .outputs()
+                    .into_iter()
+                    .map(|output| Choice {
+                        key: output.name.clone(),
+                        title: output.name,
+                        detail: output.description,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
             Target::Provider { provider, key } => {
                 let cx = Context {
                     config: &self.config,
@@ -1060,12 +1127,33 @@ impl Flint {
         self.aim = Some(Aim {
             action,
             choices,
+            supplier,
             query: String::new(),
             selected: 0,
         });
         self.pane = Pane::Target;
         self.list_open = true;
         self.just_emptied = false;
+    }
+
+    /// Asks the provider that supplies the targets for the ones matching what was typed.
+    fn supply_choices(&mut self) {
+        let Some(aim) = &mut self.aim else {
+            return;
+        };
+        let kind = self
+            .rows
+            .get(self.selected)
+            .and_then(|row| row.actions.iter().find(|a| a.id == aim.action))
+            .and_then(|action| action.target);
+        let provider = aim.supplier.and_then(|i| self.providers.get_mut(i));
+        if let (Some(kind), Some(provider)) = (kind, provider) {
+            let cx = Context {
+                config: &self.config,
+                compositor: self.compositor.as_ref(),
+            };
+            aim.choices = provider.choices(kind, &aim.query, &cx).unwrap_or_default();
+        }
     }
 
     /// Back from the target tile to the action it belongs to.
@@ -1081,7 +1169,7 @@ impl Flint {
             return Vec::new();
         };
         let query = aim.query.trim();
-        if query.is_empty() {
+        if query.is_empty() || aim.supplier.is_some() {
             return aim.choices.iter().collect();
         }
         let mut matcher = Matcher::new(query);

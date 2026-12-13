@@ -419,7 +419,7 @@ fn item_actions(
     listed
 }
 
-fn intern(value: String) -> &'static str {
+pub(crate) fn intern(value: String) -> &'static str {
     let strings = INTERNER.get_or_init(|| Mutex::new(HashSet::new()));
     let mut strings = strings.lock().expect("extension string interner poisoned");
     if let Some(existing) = strings.get(value.as_str()) {

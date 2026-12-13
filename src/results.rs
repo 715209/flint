@@ -16,6 +16,10 @@ const MAX_PICK_BOOST: f32 = 4.0;
 
 /// Id of the window action that takes a workspace as its target.
 pub const MOVE_TO_WORKSPACE: &str = "move-to-workspace";
+/// Id of the window action that takes an output as its target.
+pub const MOVE_TO_MONITOR: &str = "move-to-monitor";
+/// Id of the app action that takes a file as its target.
+pub const OPEN_FILE: &str = "open-file";
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -60,7 +64,10 @@ pub fn rank(
     if query.is_empty() {
         // Most used apps first; open windows are only shown once the user types.
         for (i, app) in index.apps.iter().enumerate() {
-            scored.push((history.frecency(&app.id), app_row(i, index, Vec::new())));
+            scored.push((
+                history.frecency(&app.id),
+                app_row(i, index, Vec::new(), usage),
+            ));
         }
         scored.sort_by(|a, b| {
             b.0.total_cmp(&a.0)
@@ -90,7 +97,7 @@ pub fn rank(
                 (None, None) => continue,
             };
             let boost = 1.0 + history.frecency(&app.id).min(10.0) * 0.05;
-            scored.push((score * boost, app_row(i, index, highlight)));
+            scored.push((score * boost, app_row(i, index, highlight, usage)));
         }
         for window in windows {
             let app_name = index.by_app_id(&window.app_id).map(|a| a.name.as_str());
@@ -124,6 +131,11 @@ pub fn rank(
                         Action::new("focus", "Focus"),
                         Action::new("close", "Close"),
                         Action::new(MOVE_TO_WORKSPACE, "Move to Workspace…").target("Workspace"),
+                        Action::new(MOVE_TO_MONITOR, "Move to Monitor…").target("Monitor"),
+                        Action::new("fullscreen", "Toggle Fullscreen"),
+                        Action::new("maximize", "Toggle Maximized"),
+                        Action::new("floating", "Toggle Floating"),
+                        Action::new("screenshot", "Screenshot"),
                     ],
                     icon: index
                         .by_app_id(&window.app_id)
@@ -165,14 +177,7 @@ pub fn rank(
 
 pub(crate) fn provider_row(provider: usize, name: &str, item: Item, usage: &Usage) -> Row {
     let id = format!("{name}/{}", item.key);
-    let mut actions = item.actions;
-    // The action picked last time is the one Enter runs.
-    if let Some(at) = usage
-        .chosen(&id)
-        .and_then(|chosen| actions.iter().position(|action| action.id == chosen))
-    {
-        actions[..=at].rotate_right(1);
-    }
+    let actions = remembered(&id, item.actions, usage);
     Row {
         id,
         target: Target::Provider {
@@ -187,6 +192,17 @@ pub(crate) fn provider_row(provider: usize, name: &str, item: Item, usage: &Usag
         icon: item.icon,
         preview: item.preview,
     }
+}
+
+/// `actions` with the one picked last time for row `id` first: it is what Enter runs.
+fn remembered(id: &str, mut actions: Vec<Action>, usage: &Usage) -> Vec<Action> {
+    if let Some(at) = usage
+        .chosen(id)
+        .and_then(|chosen| actions.iter().position(|action| action.id == chosen))
+    {
+        actions[..=at].rotate_right(1);
+    }
+    actions
 }
 
 /// Whether every word of `query` starts some word of `text`, ignoring case and accents.
@@ -205,10 +221,17 @@ pub(crate) fn words_start_with(text: &str, query: &str) -> bool {
     })
 }
 
-fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
+fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>, usage: &Usage) -> Row {
     let app = &index.apps[i];
+    let id = format!("app/{}", app.id);
+    let mut actions = vec![Action::new("open", "Open")];
+    actions.extend(app.actions.iter().map(|a| Action::new(a.id, a.name)));
+    if app.opens_files() {
+        actions.push(Action::new(OPEN_FILE, "Open File…").target("File"));
+    }
     Row {
-        id: format!("app/{}", app.id),
+        actions: remembered(&id, actions, usage),
+        id,
         target: Target::App(i),
         title: app.name.clone(),
         highlight,
@@ -218,7 +241,6 @@ fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
             .or_else(|| app.comment.clone())
             .unwrap_or_default(),
         kind: "Application",
-        actions: vec![Action::new("open", "Open")],
         icon: app.icon.clone().map_or(Icon::None, Icon::Image),
         preview: None,
     }
@@ -311,6 +333,39 @@ mod tests {
         // An action the row no longer offers changes nothing.
         usage.choose("files/a.txt", "gone");
         assert_eq!(ids(&usage), ["open", "reveal", "copy"]);
+    }
+
+    #[test]
+    fn an_app_lists_its_own_actions_and_remembers_the_one_picked() {
+        let text = "[Desktop Entry]\nType=Application\nName=Fx\nExec=fx %u\nActions=private;\n\
+            [Desktop Action private]\nName=New Private Window\nExec=fx --private-window\n";
+        let index = AppIndex {
+            apps: vec![
+                crate::apps::tests::entry("fx", text),
+                crate::apps::tests::entry(
+                    "game",
+                    "[Desktop Entry]\nType=Application\nName=Game\nExec=game\n",
+                ),
+            ],
+            ..AppIndex::default()
+        };
+        let labels = |usage: &Usage, app: usize| -> Vec<&str> {
+            let row = app_row(app, &index, Vec::new(), usage);
+            row.actions.iter().map(|action| action.label).collect()
+        };
+        let mut usage = Usage::default();
+        assert_eq!(
+            labels(&usage, 0),
+            ["Open", "New Private Window", "Open File…"]
+        );
+        assert_eq!(labels(&usage, 1), ["Open"]);
+        usage.choose("app/fx", "action:private");
+        assert_eq!(
+            labels(&usage, 0),
+            ["New Private Window", "Open", "Open File…"]
+        );
+        let row = app_row(0, &index, Vec::new(), &usage);
+        assert_eq!(row.actions[2].target, Some("File"));
     }
 
     #[test]

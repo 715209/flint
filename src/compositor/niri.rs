@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use niri_ipc::socket::{SOCKET_PATH_ENV, Socket};
 use niri_ipc::{
-    Action, Event, Reply, Request, Response, Timestamp, Window, Workspace, WorkspaceReferenceArg,
+    Action, Event, Output, Reply, Request, Response, Timestamp, Window, Workspace,
+    WorkspaceReferenceArg,
 };
 
-use super::{Compositor, WindowInfo, WorkspaceInfo};
+use super::{Compositor, OutputInfo, WindowInfo, WindowState, WorkspaceInfo};
 
 const BACKOFF_MIN: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
@@ -83,6 +84,37 @@ impl Compositor for Niri {
         reply.map(drop).map_err(io::Error::other)
     }
 
+    fn outputs(&self) -> Vec<OutputInfo> {
+        let Ok(mut socket) = Socket::connect_to(&self.socket_path) else {
+            return Vec::new();
+        };
+        match socket.send(Request::Outputs) {
+            Ok(Ok(Response::Outputs(outputs))) => output_infos(outputs.into_values()),
+            _ => Vec::new(),
+        }
+    }
+
+    fn move_to_output(&self, window: u64, output: &str) -> io::Result<()> {
+        let mut socket = Socket::connect_to(&self.socket_path)?;
+        let reply = socket.send(Request::Action(Action::MoveWindowToMonitor {
+            id: Some(window),
+            output: output.to_owned(),
+        }))?;
+        reply.map(drop).map_err(io::Error::other)
+    }
+
+    fn toggle(&self, window: u64, state: WindowState) -> io::Result<()> {
+        let id = Some(window);
+        let action = match state {
+            WindowState::Fullscreen => Action::FullscreenWindow { id },
+            WindowState::Maximized => Action::MaximizeWindowToEdges { id },
+            WindowState::Floating => Action::ToggleWindowFloating { id },
+        };
+        let mut socket = Socket::connect_to(&self.socket_path)?;
+        let reply = socket.send(Request::Action(action))?;
+        reply.map(drop).map_err(io::Error::other)
+    }
+
     fn focused_output(&self) -> Option<String> {
         let mut socket = Socket::connect_to(&self.socket_path).ok()?;
         match socket.send(Request::FocusedOutput) {
@@ -114,6 +146,21 @@ fn workspace_infos(mut workspaces: Vec<Workspace>) -> Vec<WorkspaceInfo> {
             output: ws.output.unwrap_or_default(),
         })
         .collect()
+}
+
+/// The outputs that are on, by name.
+fn output_infos(outputs: impl Iterator<Item = Output>) -> Vec<OutputInfo> {
+    let mut outputs: Vec<OutputInfo> = outputs
+        .filter(|output| output.logical.is_some())
+        .map(|output| OutputInfo {
+            description: format!("{} {}", output.make, output.model)
+                .trim()
+                .to_owned(),
+            name: output.name,
+        })
+        .collect();
+    outputs.sort_by(|a, b| a.name.cmp(&b.name));
+    outputs
 }
 
 fn workspace_label(ws: &Workspace) -> String {
@@ -469,6 +516,51 @@ mod tests {
             windows: vec![window(2, 10, Some(2)), window(3, 10, Some(3))],
         });
         assert_eq!(ids(&state), [3, 2]);
+    }
+
+    #[test]
+    fn outputs_that_are_on_are_listed_by_name() {
+        let output = |name: &str, on: bool| Output {
+            name: name.into(),
+            make: "Dell".into(),
+            model: "U2720Q".into(),
+            serial: None,
+            physical_size: None,
+            modes: Vec::new(),
+            current_mode: None,
+            is_custom_mode: false,
+            vrr_supported: false,
+            vrr_enabled: false,
+            logical: on.then_some(niri_ipc::LogicalOutput {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: niri_ipc::Transform::Normal,
+            }),
+        };
+        let infos = output_infos(
+            vec![
+                output("DP-2", true),
+                output("HDMI-1", false),
+                output("DP-1", true),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            infos,
+            [
+                OutputInfo {
+                    name: "DP-1".into(),
+                    description: "Dell U2720Q".into(),
+                },
+                OutputInfo {
+                    name: "DP-2".into(),
+                    description: "Dell U2720Q".into(),
+                },
+            ]
+        );
     }
 
     #[test]

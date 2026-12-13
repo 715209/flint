@@ -8,6 +8,7 @@ use crate::providers::{Notify, Provider};
 
 use self::icon_cache::IconCache;
 use self::provider::ExtensionProvider;
+pub(crate) use self::provider::intern;
 
 pub fn load(notify: Notify, config: &Config) -> Vec<Box<dyn Provider>> {
     let icons = IconCache::new(config.clone(), notify.clone());
