@@ -34,9 +34,14 @@ impl Command {
 }
 
 pub fn socket_path() -> PathBuf {
-    dirs::runtime_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("flint.sock")
+    match dirs::runtime_dir() {
+        Some(dir) => dir.join("flint.sock"),
+        // Shared directory: keep one socket per user.
+        None => {
+            let uid = unsafe { libc::getuid() };
+            std::env::temp_dir().join(format!("flint-{uid}.sock"))
+        }
+    }
 }
 
 /// Sends a command to the running daemon.
