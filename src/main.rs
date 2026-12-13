@@ -37,13 +37,16 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let line = args.join(" ");
     match args.first().map(String::as_str) {
-        Some("daemon") => match ui::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("flint: {e}");
-                ExitCode::FAILURE
+        Some("daemon") => {
+            limit_malloc_arenas();
+            match ui::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("flint: {e}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Some("dmenu") => match dmenu_prompt(&args[1..]) {
             Ok(prompt) => match run_dmenu(prompt) {
                 Ok(true) => ExitCode::SUCCESS,
@@ -76,6 +79,14 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn limit_malloc_arenas() {
+    #[cfg(target_env = "gnu")]
+    {
+        // Renderer threads are recreated on every show, and each new thread's arena retains freed memory.
+        let _ = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
     }
 }
 
