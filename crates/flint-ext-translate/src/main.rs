@@ -41,7 +41,13 @@ fn valid_language(code: &str) -> bool {
 }
 
 fn parse_query(query: &str, mode: bool, default_target: &str) -> Option<Query> {
-    let (text, target) = if mode {
+    let prefixed = query
+        .strip_prefix("tr:")
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|(target, _)| valid_language(target));
+    let (text, target) = if let (true, Some((target, text))) = (mode, prefixed) {
+        (text, target)
+    } else if mode {
         (query, default_target)
     } else if let Some(text) = query.strip_prefix("tr ") {
         (text, default_target)

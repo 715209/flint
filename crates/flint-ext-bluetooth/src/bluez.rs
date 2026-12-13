@@ -39,12 +39,18 @@ fn snapshot(objects: &ManagedObjects) -> Snapshot {
         .filter_map(|(path, interfaces)| {
             let path = path.as_str();
             let props = interfaces.get(DEVICE)?;
-            if !path.starts_with(&prefix) || !property::<bool>(props, "Paired").unwrap_or(false) {
+            if !path.starts_with(&prefix) {
+                return None;
+            }
+            let paired = property::<bool>(props, "Paired").unwrap_or(false);
+            let name = property::<&str>(props, "Name").filter(|name| !name.is_empty());
+            // A found device that does not say what it is cannot be told from the rest.
+            if !paired && name.is_none() {
                 return None;
             }
             let title = property::<&str>(props, "Alias")
                 .filter(|alias| !alias.is_empty())
-                .or_else(|| property::<&str>(props, "Name").filter(|name| !name.is_empty()))
+                .or(name)
                 .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
             let icon = match property::<&str>(props, "Icon") {
                 Some("audio-card" | "audio-headphones" | "audio-headset") => "audio-headphones",
@@ -60,6 +66,7 @@ fn snapshot(objects: &ManagedObjects) -> Snapshot {
                 path.to_owned(),
                 Device {
                     title: title.to_owned(),
+                    paired,
                     connected: property(props, "Connected").unwrap_or(false),
                     icon,
                     battery,
@@ -71,6 +78,7 @@ fn snapshot(objects: &ManagedObjects) -> Snapshot {
     Snapshot {
         adapter: Some(adapter.to_owned()),
         powered: property(props, "Powered").unwrap_or(false),
+        scanning: property(props, "Discovering").unwrap_or(false),
         devices,
     }
 }
@@ -116,7 +124,7 @@ fn relevant_signal(signal: &Message) -> bool {
                 return false;
             };
             let names: &[&str] = match interface {
-                ADAPTER => &["Powered"],
+                ADAPTER => &["Powered", "Discovering"],
                 DEVICE => &["Alias", "Name", "Paired", "Connected", "Icon"],
                 BATTERY => &["Percentage"],
                 _ => return false,
@@ -201,6 +209,18 @@ impl Commands for Connection {
         Ok(())
     }
 
+    fn pair(&self, device: &str) -> Result<()> {
+        self.call_method(Some(BLUEZ), device, Some(DEVICE), "Pair", &())?;
+        self.call_method(
+            Some(BLUEZ),
+            device,
+            Some(PROPERTIES),
+            "Set",
+            &(DEVICE, "Trusted", Value::Bool(true)),
+        )?;
+        Ok(())
+    }
+
     fn remove_device(&self, adapter: &str, device: &str) -> Result<()> {
         let device = ObjectPath::try_from(device).map_err(zbus::Error::from)?;
         self.call_method(
@@ -212,6 +232,17 @@ impl Commands for Connection {
         )?;
         Ok(())
     }
+}
+
+/// Looks for new devices for `duration`. BlueZ stops looking when the connection that
+/// asked goes away, so this holds it until then.
+pub(crate) fn scan(adapter: &str, duration: Duration) -> Result<()> {
+    let bus = command_bus()?;
+    bus.set_power(adapter, true)?;
+    bus.call_method(Some(BLUEZ), adapter, Some(ADAPTER), "StartDiscovery", &())?;
+    std::thread::sleep(duration);
+    bus.call_method(Some(BLUEZ), adapter, Some(ADAPTER), "StopDiscovery", &())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -308,6 +339,7 @@ pub(crate) mod tests {
             decoded.devices[MAX],
             Device {
                 title: "Brian's AirPods Max".into(),
+                paired: true,
                 connected: true,
                 icon: "audio-headphones",
                 battery: Some(80),
@@ -317,6 +349,7 @@ pub(crate) mod tests {
             decoded.devices[PRO],
             Device {
                 title: "Brian's AirPods Pro".into(),
+                paired: true,
                 connected: false,
                 icon: "bluetooth",
                 battery: Some(30),
