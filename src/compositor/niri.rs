@@ -54,6 +54,25 @@ impl Compositor for Niri {
         let reply = socket.send(Request::Action(Action::FocusWindow { id }))?;
         reply.map(drop).map_err(io::Error::other)
     }
+
+    fn focused_output(&self) -> Option<String> {
+        let mut socket = Socket::connect_to(&self.socket_path).ok()?;
+        match socket.send(Request::FocusedOutput) {
+            Ok(Ok(Response::FocusedOutput(output))) => output.map(|o| o.name),
+            _ => None,
+        }
+    }
+
+    fn screenshot_window(&self, id: u64) -> io::Result<()> {
+        let mut socket = Socket::connect_to(&self.socket_path)?;
+        let reply = socket.send(Request::Action(Action::ScreenshotWindow {
+            id: Some(id),
+            write_to_disk: true,
+            show_pointer: false,
+            path: None,
+        }))?;
+        reply.map(drop).map_err(io::Error::other)
+    }
 }
 
 fn lock(snapshot: &Snapshot) -> std::sync::MutexGuard<'_, Vec<WindowInfo>> {

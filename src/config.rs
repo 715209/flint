@@ -25,6 +25,8 @@ pub struct Config {
     pub terminal: Option<String>,
     /// Icon theme name; when unset the GTK theme, then common themes, are tried.
     pub icon_theme: Option<String>,
+    /// Where screenshots are saved; defaults to `Screenshots` in the pictures folder.
+    pub screenshot_dir: Option<String>,
 }
 
 impl Default for Config {
@@ -37,6 +39,7 @@ impl Default for Config {
             animations: true,
             terminal: None,
             icon_theme: None,
+            screenshot_dir: None,
         }
     }
 }

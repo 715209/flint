@@ -1,10 +1,13 @@
 mod apps;
+mod capture;
 mod compositor;
 mod config;
 mod history;
 mod ipc;
 mod results;
+mod screenshot;
 mod search;
+mod selector;
 mod theme;
 mod ui;
 
@@ -17,11 +20,14 @@ Usage: flint <command>
   toggle   Show the launcher, or hide it when it is open
   show     Show the launcher
   hide     Hide the launcher
-  quit     Stop the daemon";
+  quit     Stop the daemon
+  screenshot region|window|screen
+           Take a screenshot: pick an area, the focused window, or the focused output";
 
 fn main() -> ExitCode {
-    let arg = std::env::args().nth(1);
-    match arg.as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let line = args.join(" ");
+    match args.first().map(String::as_str) {
         Some("daemon") => match ui::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -29,8 +35,8 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(command) if ipc::Command::parse(command).is_some() => {
-            let command = ipc::Command::parse(command).unwrap();
+        Some(_) if ipc::Command::parse(&line).is_some() => {
+            let command = ipc::Command::parse(&line).unwrap();
             match ipc::send(command) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

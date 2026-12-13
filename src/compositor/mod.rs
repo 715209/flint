@@ -23,6 +23,13 @@ pub trait Compositor: Send + Sync {
 
     /// Focuses a window, switching workspace if needed.
     fn focus(&self, id: u64) -> std::io::Result<()>;
+
+    /// Name of the output that has focus, as `wl_output` reports it.
+    fn focused_output(&self) -> Option<String>;
+
+    /// Takes a screenshot of a window, to the clipboard and the compositor's screenshot
+    /// folder.
+    fn screenshot_window(&self, id: u64) -> std::io::Result<()>;
 }
 
 /// Picks the backend for the running compositor, or `None` when it is unsupported

@@ -19,11 +19,14 @@ use iced_layershell::settings::{LayerShellSettings, StartMode};
 use iced_layershell::to_layer_message;
 
 use crate::apps::{self, AppIndex};
+use crate::capture::{self, Shot};
 use crate::compositor::{self, Compositor, WindowInfo};
 use crate::config::Config;
 use crate::history::History;
 use crate::ipc;
 use crate::results::{self, Row, Target};
+use crate::screenshot::{self, Kind};
+use crate::selector::{self, Selector};
 use crate::theme::Palette;
 
 const INPUT_ID: &str = "query";
@@ -41,6 +44,8 @@ const FADE_HEAD_START: Duration = Duration::from_millis(25);
 /// Distance the panel rises while fading in.
 const FADE_RISE: f32 = 6.0;
 const SELECTION_SLIDE: Duration = Duration::from_millis(70);
+/// Time given to the compositor to take the launcher off screen before a capture.
+const HIDE_SETTLE: Duration = Duration::from_millis(80);
 
 const INTER: Font = Font::with_name("Inter");
 const INTER_SEMIBOLD: Font = Font {
@@ -84,6 +89,12 @@ enum Message {
     WindowOpened,
     WindowClosed(window::Id),
     Frame(Instant),
+    Screenshot(Kind),
+    /// A capture finished: the output it came from and the image.
+    Captured(Kind, Result<(String, Arc<Shot>), String>),
+    Selector(selector::Event),
+    SelectorKey(keyboard::Event),
+    Resized(window::Id, iced::Size),
 }
 
 struct Flint {
@@ -93,9 +104,12 @@ struct Flint {
     history: History,
     compositor: Option<Arc<dyn Compositor>>,
     search_icon: svg::Handle,
+    region_icon: svg::Handle,
 
     /// The launcher surface, when shown.
     window: Option<window::Id>,
+    /// The region selector and its surface, while an area is being picked.
+    selector: Option<(window::Id, Selector)>,
     /// Windows as of the moment the launcher was shown.
     windows: Vec<WindowInfo>,
     query: String,
@@ -121,7 +135,11 @@ impl Flint {
             search_icon: svg::Handle::from_memory(
                 include_bytes!("../assets/icons/search.svg").as_slice(),
             ),
+            region_icon: svg::Handle::from_memory(
+                include_bytes!("../assets/icons/region.svg").as_slice(),
+            ),
             window: None,
+            selector: None,
             windows: Vec::new(),
             query: String::new(),
             rows: Vec::new(),
@@ -163,6 +181,15 @@ impl Flint {
                 subscriptions.push(window::frames().map(Message::Frame));
             }
         }
+        if self.selector.is_some() {
+            subscriptions.push(iced::event::listen_with(|event, _, id| match event {
+                iced::Event::Keyboard(event) => Some(Message::SelectorKey(event)),
+                iced::Event::Window(
+                    window::Event::Opened { size, .. } | window::Event::Resized(size),
+                ) => Some(Message::Resized(id, size)),
+                _ => None,
+            }));
+        }
         Subscription::batch(subscriptions)
     }
 
@@ -170,6 +197,9 @@ impl Flint {
         match message {
             Message::Ipc(command) => match (command, self.window) {
                 (ipc::Command::Quit, _) => iced::exit(),
+                (ipc::Command::Screenshot(kind), _) => self.screenshot(kind),
+                // The selector owns the screen until it is answered.
+                _ if self.selector.is_some() => Task::none(),
                 (ipc::Command::Show | ipc::Command::Toggle, None) => self.show(),
                 (ipc::Command::Hide | ipc::Command::Toggle, Some(_)) => self.hide(),
                 _ => Task::none(),
@@ -211,7 +241,52 @@ impl Flint {
                 if self.window == Some(id) {
                     self.window = None;
                 }
+                if self.selector.as_ref().is_some_and(|(s, _)| *s == id) {
+                    self.selector = None;
+                }
                 Task::none()
+            }
+            Message::Screenshot(kind) => self.screenshot(kind),
+            Message::Captured(kind, Ok((output, shot))) => match kind {
+                Kind::Region => self.select_region(output, shot),
+                _ => {
+                    deliver(shot, true, true, self.config.clone());
+                    Task::none()
+                }
+            },
+            Message::Captured(_, Err(e)) => {
+                eprintln!("flint: screenshot failed: {e}");
+                Task::none()
+            }
+            Message::Selector(event) => {
+                if let Some((_, selector)) = &mut self.selector {
+                    selector.update(event);
+                }
+                Task::none()
+            }
+            Message::Resized(id, size) => {
+                if let Some((surface, selector)) = &mut self.selector
+                    && *surface == id
+                {
+                    selector.update(selector::Event::Resized(size));
+                }
+                Task::none()
+            }
+            Message::SelectorKey(event) => {
+                let outcome = self.selector.as_ref().and_then(|(_, s)| s.on_key(&event));
+                let Some(outcome) = outcome else {
+                    return Task::none();
+                };
+                let Some((id, selector)) = self.selector.take() else {
+                    return Task::none();
+                };
+                if outcome != selector::Outcome::Cancel
+                    && let Some(shot) = selector.selected()
+                {
+                    let copy = outcome == selector::Outcome::Copy;
+                    deliver(Arc::new(shot), copy, !copy, self.config.clone());
+                }
+                Task::done(Message::RemoveWindow(id))
             }
             Message::Frame(now) => {
                 self.now = now;
@@ -261,11 +336,84 @@ impl Flint {
         Task::batch([Task::done(Message::RemoveWindow(id)), self.reindex()])
     }
 
+    /// Starts a screenshot, closing the launcher first so it is not in the picture.
+    fn screenshot(&mut self, kind: Kind) -> Task<Message> {
+        if self.selector.is_some() {
+            return Task::none();
+        }
+        let was_open = self.window.is_some();
+        if !was_open {
+            self.config = Config::load();
+            self.palette = Palette::new(&self.config);
+        }
+        let compositor = self.compositor.clone();
+        if kind == Kind::Window {
+            // Most recently focused first; the launcher itself is not a window.
+            let window = match (&compositor, was_open) {
+                (Some(_), true) => self.windows.first().map(|w| w.id),
+                (Some(c), false) => c.windows().first().map(|w| w.id),
+                (None, _) => None,
+            };
+            match (compositor, window) {
+                (Some(compositor), Some(id)) => {
+                    if let Err(e) = compositor.screenshot_window(id) {
+                        eprintln!("flint: failed to screenshot window {id}: {e}");
+                    }
+                }
+                (None, _) => eprintln!("flint: window screenshots need a supported compositor"),
+                (_, None) => eprintln!("flint: no window to screenshot"),
+            }
+            return self.hide();
+        }
+
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            if was_open {
+                std::thread::sleep(HIDE_SETTLE);
+            }
+            let output = compositor.and_then(|c| c.focused_output());
+            let _ = tx.send(
+                capture::output(output.as_deref())
+                    .map(|(name, shot)| (name, Arc::new(shot)))
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        let captured = Task::perform(rx, move |result| {
+            Message::Captured(
+                kind,
+                result.unwrap_or_else(|_| Err("capture thread died".into())),
+            )
+        });
+        Task::batch([self.hide(), captured])
+    }
+
+    /// Opens the region selector over the output the capture came from.
+    fn select_region(&mut self, output: String, shot: Arc<Shot>) -> Task<Message> {
+        let (id, open) = Message::layershell_open(NewLayerShellSettings {
+            size: None,
+            layer: Layer::Overlay,
+            anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            exclusive_zone: Some(-1),
+            margin: None,
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            output_option: if output.is_empty() {
+                OutputOption::Active
+            } else {
+                OutputOption::OutputName(output)
+            },
+            events_transparent: false,
+            namespace: Some("flint-selector".into()),
+        });
+        self.selector = Some((id, Selector::new(shot)));
+        open
+    }
+
     fn activate(&mut self) -> Task<Message> {
         let Some(row) = self.rows.get(self.selected) else {
             return Task::none();
         };
         match row.target {
+            Target::Screenshot(kind) => return self.screenshot(kind),
             Target::App(i) => {
                 let app = &self.index.apps[i];
                 match apps::launch(app, &self.config) {
@@ -340,7 +488,12 @@ impl Flint {
         )
     }
 
-    fn view(&self, _window: window::Id) -> Element<'_, Message> {
+    fn view(&self, window: window::Id) -> Element<'_, Message> {
+        if let Some((id, selector)) = &self.selector
+            && *id == window
+        {
+            return selector.view(self.palette).map(Message::Selector);
+        }
         let fade = self.fade();
         let p = self.palette.faded(fade);
 
@@ -416,6 +569,7 @@ impl Flint {
 
         let action = match self.rows.get(self.selected).map(|r| &r.target) {
             Some(Target::Window(_)) => "Focus",
+            Some(Target::Screenshot(_)) => "Run",
             _ => "Open",
         };
         let footer = container(
@@ -462,13 +616,24 @@ impl Flint {
     fn row<'a>(&'a self, i: usize, row: &'a Row, p: Palette, fade: f32) -> Element<'a, Message> {
         let selected = i == self.selected;
 
-        let icon: Element<'_, Message> = match &row.icon {
-            Some(handle) => image(handle.clone())
+        let icon: Element<'_, Message> = match (&row.icon, &row.target) {
+            (Some(handle), _) => image(handle.clone())
                 .width(26)
                 .height(26)
                 .opacity(fade)
                 .into(),
-            None => Space::new().width(26).height(26).into(),
+            (None, Target::Screenshot(_)) => container(
+                svg(self.region_icon.clone())
+                    .width(20)
+                    .height(20)
+                    .opacity(fade)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.6)),
+                    }),
+            )
+            .center(26)
+            .into(),
+            (None, _) => Space::new().width(26).height(26).into(),
         };
 
         let title = rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
@@ -596,6 +761,25 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
         keyboard::Key::Character("p" | "k") if modifiers.control() => Some(Message::Move(-1)),
         _ => None,
     }
+}
+
+/// Encodes the image off the UI thread, then copies and/or saves it.
+fn deliver(shot: Arc<Shot>, copy: bool, save: bool, config: Config) {
+    std::thread::spawn(move || {
+        let png = match screenshot::encode_png(&shot) {
+            Ok(png) => png,
+            Err(e) => return eprintln!("flint: cannot encode screenshot: {e}"),
+        };
+        if save {
+            match screenshot::save(&png, &config) {
+                Ok(path) => eprintln!("flint: saved {}", path.display()),
+                Err(e) => eprintln!("flint: cannot save screenshot: {e}"),
+            }
+        }
+        if copy && let Err(e) = screenshot::copy(png) {
+            eprintln!("flint: cannot copy screenshot: {e}");
+        }
+    });
 }
 
 /// Commands arriving on the control socket.

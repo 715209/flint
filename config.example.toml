@@ -24,3 +24,7 @@ animations = true
 
 # Icon theme name. When unset, the GTK theme and then common themes are tried.
 # icon_theme = "Papirus-Dark"
+
+# Where "Screenshot screen" and S in the region selector save files.
+# Defaults to Screenshots in your pictures folder.
+# screenshot_dir = "~/Pictures/Screenshots"
