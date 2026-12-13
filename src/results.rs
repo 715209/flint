@@ -41,6 +41,8 @@ pub struct Row {
     pub kind: &'static str,
     /// The first runs on Enter; never empty.
     pub actions: Vec<Action>,
+    /// Whether the Right arrow steps into the row.
+    pub enter: bool,
     pub icon: Icon,
     pub preview: Option<PathBuf>,
 }
@@ -125,6 +127,7 @@ pub fn rank(
                         Action::new("close", "Close"),
                         Action::new(MOVE_TO_WORKSPACE, "Move to Workspace…").target("Workspace"),
                     ],
+                    enter: false,
                     icon: index
                         .by_app_id(&window.app_id)
                         .and_then(|a| a.icon.clone())
@@ -184,6 +187,7 @@ pub(crate) fn provider_row(provider: usize, name: &str, item: Item, usage: &Usag
         detail: item.detail,
         kind: item.kind,
         actions,
+        enter: item.enter,
         icon: item.icon,
         preview: item.preview,
     }
@@ -219,6 +223,7 @@ fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
             .unwrap_or_default(),
         kind: "Application",
         actions: vec![Action::new("open", "Open")],
+        enter: false,
         icon: app.icon.clone().map_or(Icon::None, Icon::Image),
         preview: None,
     }
@@ -293,6 +298,7 @@ mod tests {
                 Action::new("reveal", "Show in Folder"),
                 Action::new("copy", "Copy Path"),
             ],
+            enter: false,
             icon: Icon::None,
             preview: None,
             score: 0.0,

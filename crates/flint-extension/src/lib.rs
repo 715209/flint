@@ -72,6 +72,10 @@ pub struct Item {
     pub score: Option<f32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub confirm: bool,
+    /// What stepping into the item lists. Each child is an item of its own, with a key
+    /// unlike any other in the reply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Item>,
 }
 
 impl Item {
@@ -126,6 +130,12 @@ impl Item {
 
     pub fn confirm(mut self) -> Self {
         self.confirm = true;
+        self
+    }
+
+    /// Adds a row to what stepping into this item lists.
+    pub fn child(mut self, child: Item) -> Self {
+        self.children.push(child);
         self
     }
 }
@@ -607,6 +617,21 @@ mod tests {
 
         assert_eq!(*events.lock().unwrap(), ["action:gif:copy-file"]);
         assert_eq!(output(&writer), [json!({"type":"done","effect":"hide"})]);
+    }
+
+    #[test]
+    fn children_serialize_only_when_there_are_any() {
+        let plain = serde_json::to_value(Item::new("a", "A")).unwrap();
+        assert!(plain.get("children").is_none());
+        let parent = Item::new("device", "Headphones").child(Item::new("device/off", "Disconnect"));
+        assert_eq!(
+            serde_json::to_value(parent).unwrap(),
+            json!({
+                "key": "device",
+                "title": "Headphones",
+                "children": [{"key": "device/off", "title": "Disconnect"}],
+            })
+        );
     }
 
     #[test]

@@ -55,6 +55,9 @@ pub struct ProcessItem {
     pub score: Option<f32>,
     #[serde(default)]
     pub confirm: bool,
+    /// What stepping into the item lists. Keys are unique across the whole reply.
+    #[serde(default)]
+    pub children: Vec<ProcessItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -693,7 +696,21 @@ mod tests {
             actions: Vec::new(),
             score: None,
             confirm: false,
+            children: Vec::new(),
         }
+    }
+
+    #[test]
+    fn children_are_optional_and_nest() {
+        let plain: ProcessItem = serde_json::from_str(r#"{"key":"a","title":"A"}"#).unwrap();
+        assert!(plain.children.is_empty());
+        let nested: ProcessItem = serde_json::from_str(
+            r#"{"key":"a","title":"A","children":[
+                {"key":"a/b","title":"B","children":[{"key":"a/b/c","title":"C"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(nested.children[0].children[0].key, "a/b/c");
     }
 
     #[test]

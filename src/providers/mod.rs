@@ -63,6 +63,8 @@ pub struct Item {
     pub kind: &'static str,
     /// What the row can do. The first runs on Enter; never empty.
     pub actions: Vec<Action>,
+    /// Whether the row can be stepped into; its provider then answers [`Provider::children`].
+    pub enter: bool,
     pub icon: Icon,
     pub preview: Option<std::path::PathBuf>,
     /// Ranking against apps/windows in the main search (nucleo scores). Ignored
@@ -162,8 +164,8 @@ pub enum Effect {
     Hide,
     Stay,
     Enter(&'static str),
-    /// Replaces what is typed and keeps the launcher open.
-    Query(String),
+    /// Steps into the row the action ran on, as the Right arrow does.
+    Browse,
     Screenshot(Kind),
 }
 
@@ -213,6 +215,12 @@ pub trait Provider: Send {
     }
 
     /// Handles Enter when there is no row to activate.
+    /// What stepping into the row `key` lists, narrowed by `query`, best first. `None` once
+    /// the row is gone or cannot be stepped into. Runs on every keystroke, like `list`.
+    fn children(&mut self, _key: &str, _query: &str, _cx: &Context) -> Option<Vec<Item>> {
+        None
+    }
+
     fn activate_empty(&mut self, _query: &str, _cx: &Context) -> Option<Effect> {
         None
     }
@@ -258,6 +266,24 @@ pub fn rank_mode(
     rows
 }
 
+/// The rows inside the row `key` of a provider, in the provider's order.
+pub fn rank_children(
+    provider_index: usize,
+    provider: &mut dyn Provider,
+    key: &str,
+    query: &str,
+    usage: &Usage,
+    cx: &Context<'_>,
+) -> Option<Vec<crate::results::Row>> {
+    let mut rows: Vec<crate::results::Row> = provider
+        .children(key, query, cx)?
+        .into_iter()
+        .map(|item| crate::results::provider_row(provider_index, provider.name(), item, usage))
+        .collect();
+    rows.truncate(MAX_MODE_ROWS);
+    Some(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +314,7 @@ mod tests {
                     detail: String::new(),
                     kind: "Test",
                     actions: vec![Action::new("default", "Run")],
+                    enter: false,
                     icon: Icon::None,
                     preview: None,
                     score: 0.0,
@@ -295,9 +322,35 @@ mod tests {
                 .collect()
         }
 
+        fn children(&mut self, key: &str, query: &str, cx: &Context) -> Option<Vec<Item>> {
+            (key == "first").then(|| {
+                let mut rows = self.list(query, cx);
+                rows.retain(|row| row.title.contains(query));
+                rows
+            })
+        }
+
         fn activate(&mut self, _key: &str, _action: &str, _cx: &Context) -> Effect {
             Effect::Hide
         }
+    }
+
+    #[test]
+    fn children_keep_the_providers_order_and_stop_at_a_row_without_any() {
+        let config = Config::default();
+        let cx = Context {
+            config: &config,
+            compositor: None,
+        };
+        let usage = Usage::default();
+        let inside = |key: &str, query: &str| -> Option<Vec<String>> {
+            rank_children(1, &mut Ordered, key, query, &usage, &cx)
+                .map(|rows| rows.into_iter().map(|row| row.title).collect())
+        };
+        assert_eq!(inside("first", "").unwrap(), ["third", "first", "second"]);
+        assert_eq!(inside("first", "ir").unwrap(), ["third", "first"]);
+        assert!(inside("first", "zzz").unwrap().is_empty());
+        assert!(inside("second", "").is_none());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod apps;
 mod capture;
+mod caret;
 mod clipboard;
 mod compositor;
 mod config;
