@@ -28,10 +28,15 @@ animations = true
 # Where "Screenshot screen" and S in the region selector save files.
 # Defaults to Screenshots in your pictures folder.
 # screenshot_dir = "~/Pictures/Screenshots"
-
 # Extension settings. Per-extension tables are sent to the extension in `init`.
 [extensions]
 # disabled = ["spotify"]
 
 # [extensions.translate]
 # target = "en"
+
+[clipboard]
+# Watch the Wayland clipboard and keep recent entries.
+enabled = true
+# Maximum number of entries to keep on disk.
+max_entries = 100
