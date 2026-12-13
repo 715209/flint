@@ -21,8 +21,8 @@ const MAX_ENTRIES: usize = 500_000;
 const MIN_MAIN_QUERY: usize = 3;
 const MAX_MAIN_ROWS: usize = 3;
 
-/// A file named exactly as typed goes first, also before a web address the same text
-/// could be read as (`flake.nix`).
+/// In the main search a file named exactly as typed goes before the web address the same
+/// text could be read as (`flake.nix`).
 const EXACT_NAME_SCORE: f32 = 20_000.0;
 
 const OPEN: &str = "open";
@@ -223,7 +223,17 @@ impl Files {
                     if strong && !words_start_with(entry.name(), &words) {
                         return None;
                     }
-                    return Some((hit.score as f32 * self.boost(entry), entry, hit.indices));
+                    // Only a name with a dot can be read as a web address; without one an
+                    // app of the same name keeps its place.
+                    let score = if strong
+                        && query.contains('.')
+                        && entry.name().eq_ignore_ascii_case(query)
+                    {
+                        EXACT_NAME_SCORE + self.boost(entry)
+                    } else {
+                        hit.score as f32 * self.boost(entry)
+                    };
+                    return Some((score, entry, hit.indices));
                 }
                 if strong {
                     return None;
@@ -305,8 +315,8 @@ impl Provider for Files {
                 self.matches(query, true, MAX_MAIN_ROWS)
                     .into_iter()
                     .map(|item| Item {
-                        score: if item.title.eq_ignore_ascii_case(query) {
-                            EXACT_NAME_SCORE
+                        score: if item.score >= EXACT_NAME_SCORE {
+                            item.score
                         } else {
                             item.score * 0.8
                         },
@@ -592,7 +602,7 @@ mod tests {
 
     #[test]
     fn a_file_named_as_typed_outranks_everything() {
-        let tree = Tree::new("exact", &["flake.nix", "flake.nix.bak"]);
+        let tree = Tree::new("exact", &["flake.nix", "flake.nix.bak", "Music/a.mp3"]);
         let mut files = tree.files(tree.scan());
         let config = crate::config::Config::default();
         let cx = Context {
@@ -601,8 +611,13 @@ mod tests {
         };
         let rows = files.search("flake.nix", &cx);
         let score = |title: &str| rows.iter().find(|row| row.title == title).unwrap().score;
-        assert_eq!(score("flake.nix"), EXACT_NAME_SCORE);
+        assert!(score("flake.nix") >= EXACT_NAME_SCORE);
         assert!(score("flake.nix.bak") < 10_000.0);
+        // Not lost behind longer names that match as well.
+        assert_eq!(files.matches("flake.nix", true, 1)[0].title, "flake.nix");
+        // A plain name is no web address, so an app called the same stays ahead.
+        let rows = files.search("music", &cx);
+        assert!(rows.iter().all(|row| row.score < 10_000.0) && !rows.is_empty());
     }
 
     #[test]
