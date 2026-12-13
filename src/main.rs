@@ -3,6 +3,7 @@ mod capture;
 mod clipboard;
 mod compositor;
 mod config;
+mod extensions;
 mod history;
 mod ipc;
 mod providers;

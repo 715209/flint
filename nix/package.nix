@@ -31,10 +31,14 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../src
       ../assets
+      ../crates
+      ../extensions
     ];
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+  cargoBuildFlags = [ "--workspace" ];
+  cargoTestFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     patchelf
@@ -44,6 +48,12 @@ rustPlatform.buildRustPackage {
     wayland
     libxkbcommon
   ];
+
+  postInstall = ''
+    mkdir -p $out/share/flint/extensions
+    cp -R extensions/. $out/share/flint/extensions/
+    rm -f $out/bin/flint-ext-hello
+  '';
 
   postFixup = ''
     patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/flint

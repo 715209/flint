@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::screenshot::Kind;
 
 pub(crate) mod calc;
+pub(crate) mod clipboard_history;
 pub(crate) mod dmenu;
 pub(crate) mod screenshot;
 
@@ -31,7 +32,6 @@ impl Notify {
         Self { sender }
     }
 
-    #[allow(dead_code)]
     pub fn changed(&self) {
         let _ = self.sender.unbounded_send(());
     }
@@ -87,9 +87,7 @@ pub struct Context<'a> {
 
 pub enum Effect {
     Hide,
-    #[allow(dead_code)]
     Stay,
-    #[allow(dead_code)]
     Enter(&'static str),
     Screenshot(Kind),
 }
@@ -124,12 +122,14 @@ pub trait Provider: Send {
 
 /// Every provider, in registration order. New providers add one line here.
 pub fn all(notify: Notify, dmenu: dmenu::Dmenu) -> Vec<Box<dyn Provider>> {
-    let _ = &notify;
-    vec![
+    let mut providers: Vec<Box<dyn Provider>> = vec![
         Box::new(calc::Calculator::new()),
         Box::new(screenshot::Screenshots),
         Box::new(dmenu),
-    ]
+        Box::new(clipboard_history::ClipboardHistory::new(notify.clone())),
+    ];
+    providers.extend(crate::extensions::load(notify, &Config::load()));
+    providers
 }
 
 pub fn rank_mode(

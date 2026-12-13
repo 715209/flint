@@ -286,7 +286,8 @@ impl Flint {
                 self.selected = i;
                 self.activate()
             }
-            Message::Activate => self.activate(),
+            Message::Activate if self.selector.is_none() => self.activate(),
+            Message::Activate => Task::none(),
             Message::Hide => self.hide(),
             Message::WindowOpened => operation::focus(INPUT_ID),
             Message::WindowClosed(id) => {
@@ -687,7 +688,6 @@ impl Flint {
             )
             .id(INPUT_ID)
             .on_input(Message::Query)
-            .on_submit(Message::Activate)
             .size(20)
             .padding(0)
             .style(move |_, _| text_input::Style {
@@ -927,10 +927,17 @@ fn make_span(
 
 fn on_key(event: keyboard::Event) -> Option<Message> {
     use keyboard::key::Named;
-    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+    let keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        repeat,
+        ..
+    } = event
+    else {
         return None;
     };
     match key.as_ref() {
+        keyboard::Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
         keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
         keyboard::Key::Named(Named::Backspace) => Some(Message::LeaveMode),
         keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(1)),
@@ -983,4 +990,32 @@ fn ipc_commands() -> impl iced::futures::Stream<Item = ipc::Event> {
         }
     }
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enter_event(repeat: bool) -> keyboard::Event {
+        use keyboard::key::{Code, Named, Physical};
+
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Enter),
+            modified_key: keyboard::Key::Named(Named::Enter),
+            physical_key: Physical::Code(Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat,
+        }
+    }
+
+    #[test]
+    fn repeated_enter_does_not_activate() {
+        assert!(matches!(
+            on_key(enter_event(false)),
+            Some(Message::Activate)
+        ));
+        assert!(on_key(enter_event(true)).is_none());
+    }
 }

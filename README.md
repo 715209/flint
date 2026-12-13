@@ -90,6 +90,19 @@ Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
 
 Files are saved as PNG in `screenshot_dir`. Capture uses `wlr-screencopy`.
 
+### Clipboard history
+
+Type `clipboard` in the launcher and open **Clipboard history**, or run `flint show clipboard`
+to open the clipboard mode directly.
+
+- Watches the Wayland clipboard via `ext-data-control-v1` (falling back to
+  `zwlr_data_control_manager_v1`) and records recent text, links, hex colors, and PNG images.
+- Entries tagged with `x-kde-passwordManagerHint` (password managers and sensitive copies) are
+  skipped and never stored.
+- Press Enter on an entry to copy it back to the clipboard.
+- Stored under `$XDG_DATA_HOME/flint/clipboard/` (mode `0700`, files `0600`). Configure
+  `[clipboard]` (`enabled`, `max_entries`) in `config.toml`.
+
 ### Calculator
 
 Type a math expression, percentage, base conversion, or unit conversion directly in the main
@@ -100,6 +113,26 @@ pinned at the top; press Enter to copy the plain result to the clipboard.
 
 flint reads `~/.config/flint/config.toml` each time it is shown. See
 [`config.example.toml`](config.example.toml) for the options and their defaults.
+
+## Extensions
+
+See the [extension guide](docs/extensions.md) for the manifest, JSON-lines protocol, and
+Python helper.
+
+### Bluetooth
+
+Open Bluetooth mode with `flint show bluetooth` or by selecting **Bluetooth** in
+main search. Toggle the adapter's power, or connect and disconnect paired devices.
+You can also search for a paired device by name directly from main search. Connected
+devices show their battery level when BlueZ reports it.
+
+Requires BlueZ on the system bus. There are no `[extensions.bluetooth]` settings.
+
+### Power
+
+Search for `lock`, `sleep`, `log out`, `restart`, `power off`, or
+`reboot to firmware`. Log out, reboot, shutdown, and reboot to firmware require a
+second Enter to confirm. Power runs no background process and has no settings.
 
 ## Development
 
