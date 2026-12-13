@@ -21,6 +21,10 @@ const MAX_ENTRIES: usize = 500_000;
 const MIN_MAIN_QUERY: usize = 3;
 const MAX_MAIN_ROWS: usize = 3;
 
+/// A file named exactly as typed goes first, also before a web address the same text
+/// could be read as (`flake.nix`).
+const EXACT_NAME_SCORE: f32 = 20_000.0;
+
 const OPEN: &str = "open";
 const BROWSE: &str = "browse";
 const REVEAL: &str = "reveal";
@@ -301,7 +305,11 @@ impl Provider for Files {
                 self.matches(query, true, MAX_MAIN_ROWS)
                     .into_iter()
                     .map(|item| Item {
-                        score: item.score * 0.8,
+                        score: if item.title.eq_ignore_ascii_case(query) {
+                            EXACT_NAME_SCORE
+                        } else {
+                            item.score * 0.8
+                        },
                         ..item
                     }),
             );
@@ -580,6 +588,21 @@ mod tests {
         let exact = files.matches("invoice-march.pdf", true, 10);
         assert_eq!(exact.len(), 1);
         assert_eq!(titles(false).len(), 2);
+    }
+
+    #[test]
+    fn a_file_named_as_typed_outranks_everything() {
+        let tree = Tree::new("exact", &["flake.nix", "flake.nix.bak"]);
+        let mut files = tree.files(tree.scan());
+        let config = crate::config::Config::default();
+        let cx = Context {
+            config: &config,
+            compositor: None,
+        };
+        let rows = files.search("Flake.nix", &cx);
+        let score = |title: &str| rows.iter().find(|row| row.title == title).unwrap().score;
+        assert_eq!(score("flake.nix"), EXACT_NAME_SCORE);
+        assert!(score("flake.nix.bak") < 10_000.0);
     }
 
     #[test]
