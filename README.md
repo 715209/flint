@@ -161,10 +161,12 @@ a week.
 - Enter runs the action you picked last time for that result. Pick another one from the
   action list to change it. Only actions that close the launcher are remembered, so a
   toggle or a removal never becomes what Enter does.
+- The target you picked leads the list next time: the app for **Open With…**, per file
+  extension, the language for **Translate to…**, the engine for **Search with…**.
 
 Clipboard entries, calculator results and dmenu lines are never recorded. The rest is kept
 in `~/.local/state/flint` (`history.json`, `usage.json`, `picks.json`, `actions.json`,
-`files.json`), readable by you only; it includes the beginnings of what you typed and the
+`targets.json`, `files.json`), readable by you only; it includes the beginnings of what you typed and the
 web addresses you opened. Delete the files to start over.
 
 ### Clipboard history

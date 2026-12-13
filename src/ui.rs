@@ -243,6 +243,24 @@ struct Level {
     list_open: bool,
 }
 
+/// What a picked target is remembered under: the action, per provider, and for a file per
+/// extension. `None` where the order of the targets means something.
+fn aim_scope(row: &Row, action: &str) -> Option<String> {
+    match &row.target {
+        Target::Provider { key, .. } => {
+            let name = row.id.split('/').next().unwrap_or_default();
+            let extension = std::path::Path::new(key)
+                .extension()
+                .filter(|_| name == "files")
+                .map(|extension| extension.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            Some(format!("{name}/{action}/{extension}"))
+        }
+        Target::Text(_) => Some(format!("text/{action}")),
+        Target::App(_) | Target::Window(_) => None,
+    }
+}
+
 /// An action waiting for its target.
 struct Aim {
     /// The [`Action::id`] to run once a target is picked.
@@ -1084,11 +1102,15 @@ impl Flint {
                     return Task::none();
                 };
                 let (learns, row_id) = (provider.learns(), row.id.clone());
+                let scope = aim_scope(row, action);
                 let effect = provider.activate_on(&key, action, &target, &cx);
                 if learns {
                     self.usage.record(&row_id, &self.query);
                     if matches!(effect, Effect::Hide) {
                         self.usage.choose(&row_id, action);
+                        if let Some(scope) = scope {
+                            self.usage.aim(&scope, &target);
+                        }
                     }
                 }
                 self.apply_effect(effect)
@@ -1098,9 +1120,12 @@ impl Flint {
                     config: &self.config,
                     compositor: self.compositor.as_ref(),
                 };
-                let row_id = row.id.clone();
+                let (row_id, scope) = (row.id.clone(), aim_scope(row, action));
                 let effect =
                     crate::text::run(&mut self.providers, &text, action, Some(&target), &cx);
+                if let Some(scope) = scope {
+                    self.usage.aim(&scope, &target);
+                }
                 if matches!(effect, Effect::Hide) {
                     self.usage.choose(&row_id, action);
                 }
@@ -1194,6 +1219,12 @@ impl Flint {
                 crate::text::targets(&mut self.providers, &text, action, &cx)
             }
         };
+        let mut choices = choices;
+        // The targets picked before for this kind of row lead, most used first.
+        if let Some(scope) = aim_scope(row, action).filter(|_| supplier.is_none()) {
+            let used = |choice: &Choice| self.usage.aimed(&scope, &choice.key);
+            choices.sort_by(|a, b| used(b).total_cmp(&used(a)));
+        }
         self.aim = Some(Aim {
             action,
             choices,

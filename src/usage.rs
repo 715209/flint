@@ -27,6 +27,8 @@ pub struct Usage {
     /// The action last picked for a row.
     actions: HashMap<String, Chosen>,
     actions_path: Option<PathBuf>,
+    /// How often a target was picked, by what it was picked for.
+    targets: History,
 }
 
 impl Usage {
@@ -40,6 +42,7 @@ impl Usage {
         Self {
             uses: History::load_named("usage.json"),
             picks: History::load_named("picks.json"),
+            targets: History::load_named("targets.json"),
             actions,
             actions_path,
         }
@@ -71,6 +74,16 @@ impl Usage {
             return 0.0;
         }
         self.picks.frecency(&pick_key(&query, id))
+    }
+
+    /// Records that `target` was picked within `scope`.
+    pub fn aim(&mut self, scope: &str, target: &str) {
+        self.targets.record(&pick_key(scope, target));
+    }
+
+    /// How much `target` was picked within `scope` before.
+    pub fn aimed(&self, scope: &str, target: &str) -> f32 {
+        self.targets.frecency(&pick_key(scope, target))
     }
 
     /// Remembers `action` as what Enter runs on row `id`.
@@ -128,6 +141,15 @@ mod tests {
         assert_eq!(usage.picks("app/firefox", "s"), 0.0);
         assert_eq!(usage.picks("app/steam", ""), 0.0);
         assert!(usage.uses("app/steam") > 0.0);
+    }
+
+    #[test]
+    fn targets_are_remembered_within_their_scope() {
+        let mut usage = Usage::default();
+        usage.aim("files/open-with/pdf", "firefox");
+        assert!(usage.aimed("files/open-with/pdf", "firefox") > 0.0);
+        assert_eq!(usage.aimed("files/open-with/txt", "firefox"), 0.0);
+        assert_eq!(usage.aimed("files/open-with/pdf", "mpv"), 0.0);
     }
 
     #[test]
