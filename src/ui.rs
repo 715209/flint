@@ -153,7 +153,12 @@ impl Flint {
             window::close_events().map(Message::WindowClosed),
         ];
         if self.window.is_some() {
-            subscriptions.push(keyboard::listen().filter_map(on_key));
+            // Not `keyboard::listen`: it skips events a widget captured, and the focused
+            // input captures Escape.
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(event) => on_key(event),
+                _ => None,
+            }));
             if self.animating() {
                 subscriptions.push(window::frames().map(Message::Frame));
             }
