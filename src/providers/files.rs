@@ -206,12 +206,17 @@ impl Files {
     fn matches(&self, query: &str, strong: bool, limit: usize) -> Vec<Item> {
         let index = self.index.lock().expect("file index lock poisoned");
         let mut matcher = Matcher::new(query);
+        // Names split into words at punctuation, so the query has to as well.
+        let words: String = query
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect();
         let mut hits: Vec<(f32, &Entry, Vec<u32>)> = index
             .entries
             .iter()
             .filter_map(|entry| {
                 if let Some(hit) = matcher.score(entry.name()) {
-                    if strong && !words_start_with(entry.name(), query) {
+                    if strong && !words_start_with(entry.name(), &words) {
                         return None;
                     }
                     return Some((hit.score as f32 * self.boost(entry), entry, hit.indices));
@@ -572,6 +577,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(titles(true), ["invoice-march.pdf"]);
+        let exact = files.matches("invoice-march.pdf", true, 10);
+        assert_eq!(exact.len(), 1);
         assert_eq!(titles(false).len(), 2);
     }
 
