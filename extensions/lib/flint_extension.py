@@ -4,6 +4,12 @@ import threading
 
 
 class Extension:
+    """Handlers run on different threads.
+
+    `on_query` runs on a worker thread; `on_activate` and `on_shown` run on the
+    main thread. Use a lock for state shared between handlers.
+    """
+
     def on_init(self, settings):
         pass
 

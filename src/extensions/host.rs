@@ -35,12 +35,14 @@ pub struct ProcessItem {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub id: u64,
+    pub mode: bool,
     pub items: Vec<ProcessItem>,
 }
 
 #[derive(Default)]
 struct State {
     latest_id: u64,
+    latest_mode: bool,
     changed_generation: u64,
     snapshot: Option<Snapshot>,
     done_count: u64,
@@ -53,6 +55,7 @@ pub struct Host {
     name: &'static str,
     command: Vec<String>,
     directory: PathBuf,
+    bundled_dir: Option<PathBuf>,
     settings: Value,
     notify: Notify,
     icons: IconCache,
@@ -66,6 +69,15 @@ struct RunningProcess {
     pid: u32,
     alive: Arc<AtomicBool>,
     sender: mpsc::Sender<Value>,
+}
+
+struct SpawnContext {
+    name: &'static str,
+    settings: Value,
+    bundled_dir: Option<PathBuf>,
+    state: SharedState,
+    notify: Notify,
+    icons: IconCache,
 }
 
 impl Drop for RunningProcess {
@@ -112,12 +124,18 @@ struct CopyText {
 }
 
 impl Host {
-    pub fn new(manifest: &Manifest, notify: Notify, icons: IconCache) -> Option<Self> {
+    pub fn new(
+        manifest: &Manifest,
+        notify: Notify,
+        icons: IconCache,
+        bundled_dir: Option<PathBuf>,
+    ) -> Option<Self> {
         let command = manifest.exec.clone()?;
         let mut host = Self {
             name: manifest.name,
             command,
             directory: manifest.path.clone(),
+            bundled_dir,
             settings: manifest.settings.clone(),
             notify,
             icons,
@@ -134,11 +152,11 @@ impl Host {
         self.ensure_running();
         self.next_id += 1;
         let id = self.next_id;
-        self.state
-            .0
-            .lock()
-            .expect("extension state lock poisoned")
-            .latest_id = id;
+        {
+            let mut state = self.state.0.lock().expect("extension state lock poisoned");
+            state.latest_id = id;
+            state.latest_mode = mode;
+        }
         self.send(json!({
             "type": "query",
             "id": id,
@@ -224,11 +242,14 @@ impl Host {
         match spawn(
             &self.command,
             &self.directory,
-            self.name,
-            &self.settings,
-            self.state.clone(),
-            self.notify.clone(),
-            self.icons.clone(),
+            SpawnContext {
+                name: self.name,
+                settings: self.settings.clone(),
+                bundled_dir: self.bundled_dir.clone(),
+                state: self.state.clone(),
+                notify: self.notify.clone(),
+                icons: self.icons.clone(),
+            },
         ) {
             Ok(process) => self.running = Some(process),
             Err(error) => eprintln!("flint: cannot start extension {}: {error}", self.name),
@@ -239,12 +260,16 @@ impl Host {
 fn spawn(
     argv: &[String],
     directory: &Path,
-    name: &'static str,
-    settings: &Value,
-    state: SharedState,
-    notify: Notify,
-    icons: IconCache,
+    context: SpawnContext,
 ) -> std::io::Result<RunningProcess> {
+    let SpawnContext {
+        name,
+        settings,
+        bundled_dir,
+        state,
+        notify,
+        icons,
+    } = context;
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -254,7 +279,7 @@ fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
-    if let Some(path) = python_path() {
+    if let Some(path) = python_path(bundled_dir.as_deref()) {
         command.env("PYTHONPATH", path);
     }
     let mut child = command.spawn()?;
@@ -411,28 +436,20 @@ fn accept_results(state: &SharedState, id: u64, items: Vec<ProcessItem>) -> bool
     if current.latest_id != id {
         return false;
     }
-    current.snapshot = Some(Snapshot { id, items });
+    current.snapshot = Some(Snapshot {
+        id,
+        mode: current.latest_mode,
+        items,
+    });
     true
 }
 
-fn python_path() -> Option<std::ffi::OsString> {
-    let lib = bundled_lib_dir()?;
-    let mut paths = vec![lib];
+fn python_path(bundled_dir: Option<&Path>) -> Option<std::ffi::OsString> {
+    let mut paths = vec![bundled_dir?.join("lib")];
     if let Some(current) = std::env::var_os("PYTHONPATH") {
         paths.extend(std::env::split_paths(&current));
     }
     std::env::join_paths(paths).ok()
-}
-
-fn bundled_lib_dir() -> Option<PathBuf> {
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("share/flint/extensions/lib")));
-    if let Some(path) = bundled.filter(|path| path.is_dir()) {
-        return Some(path);
-    }
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("extensions/lib");
-    path.is_dir().then_some(path)
 }
 
 #[cfg(test)]
@@ -455,14 +472,34 @@ mod tests {
     #[test]
     fn drops_stale_result_ids() {
         let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
-        state.0.lock().unwrap().latest_id = 2;
+        {
+            let mut current = state.0.lock().unwrap();
+            current.latest_id = 2;
+            current.latest_mode = true;
+        }
 
         assert!(!accept_results(&state, 1, vec![item("stale")]));
         assert!(state.0.lock().unwrap().snapshot.is_none());
         assert!(accept_results(&state, 2, vec![item("current")]));
-        assert_eq!(
-            state.0.lock().unwrap().snapshot.as_ref().unwrap().items[0].key,
-            "current"
-        );
+        let snapshot = state.0.lock().unwrap().snapshot.clone().unwrap();
+        assert_eq!(snapshot.items[0].key, "current");
+        assert!(snapshot.mode);
+
+        {
+            let mut current = state.0.lock().unwrap();
+            current.latest_id = 3;
+            current.latest_mode = false;
+        }
+        assert!(accept_results(&state, 3, vec![item("main")]));
+        assert!(!state.0.lock().unwrap().snapshot.as_ref().unwrap().mode);
+    }
+
+    #[test]
+    fn python_path_prepends_lib_beside_the_extensions_directory() {
+        let bundled_dir = Path::new("/opt/flint/share/flint/extensions");
+        let path = python_path(Some(bundled_dir)).unwrap();
+        let paths = std::env::split_paths(&path).collect::<Vec<_>>();
+
+        assert_eq!(paths.first(), Some(&bundled_dir.join("lib")));
     }
 }
