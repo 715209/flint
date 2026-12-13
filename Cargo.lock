@@ -1111,6 +1111,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-ext-hello"
+version = "0.1.0"
+dependencies = [
+ "flint-extension",
+]
+
+[[package]]
+name = "flint-extension"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "float-cmp"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
