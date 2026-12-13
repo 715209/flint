@@ -51,6 +51,8 @@ const HINTS_HEIGHT: f32 = 28.0;
 /// Space between the tiles and the list below them.
 const LIST_GAP: f32 = 12.0;
 const PANEL_RADIUS: f32 = 14.0;
+/// Corner radius of a grid cell and the image in it.
+const GRID_CELL_RADIUS: f32 = 12.0;
 /// Height of the "No results" line that stands in for an empty list.
 const EMPTY_HEIGHT: f32 = 42.0;
 /// Transparent space around the panel that the shadow is drawn into.
@@ -1478,6 +1480,7 @@ impl Flint {
                 .width(cell_size)
                 .height(cell_size)
                 .content_fit(iced::ContentFit::Cover)
+                .border_radius(GRID_CELL_RADIUS)
                 .opacity(fade)
                 .into()
         } else {
@@ -1486,6 +1489,7 @@ impl Flint {
                     .width(cell_size)
                     .height(cell_size)
                     .content_fit(iced::ContentFit::Cover)
+                    .border_radius(GRID_CELL_RADIUS)
                     .opacity(fade)
                     .into(),
                 Icon::Symbol(handle) => container(
@@ -1503,19 +1507,29 @@ impl Flint {
             }
         };
 
-        mouse_area(
+        // The frame is its own layer: a container draws its border under its content, so the
+        // image would cover it.
+        let frame = container(Space::new())
+            .width(cell_size)
+            .height(cell_size)
+            .style(move |_| container::Style {
+                border: border::rounded(GRID_CELL_RADIUS)
+                    .color(if selected { p.accent } else { p.border })
+                    .width(if selected { 3.0 } else { 1.0 }),
+                ..Default::default()
+            });
+        mouse_area(stack![
             container(icon)
                 .width(cell_size)
                 .height(cell_size)
                 .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.panel)),
-                    border: border::rounded(8)
-                        .color(if selected { p.accent } else { p.border })
-                        .width(if selected { 3.0 } else { 1.0 }),
+                    border: border::rounded(GRID_CELL_RADIUS),
                     ..Default::default()
                 }),
-        )
+            frame,
+        ])
         .on_press(Message::Select(i))
         .into()
     }
