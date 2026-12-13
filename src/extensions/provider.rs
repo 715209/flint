@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::apps;
 use crate::providers::{Context, Effect, Icon, Item, Mode, Notify, Provider};
@@ -16,6 +17,7 @@ const MODE_KEY: &str = "\0extension-mode";
 const COMMAND_KEY_PREFIX: &str = "\0extension-command:";
 const ITEM_KEY_PREFIX: &str = "\0extension-item:";
 const CONFIRM_DETAIL: &str = "Press Enter again to confirm";
+const CONFIRM_DELAY: Duration = Duration::from_millis(300);
 
 static INTERNER: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 
@@ -23,7 +25,7 @@ pub struct ExtensionProvider {
     manifest: Manifest,
     host: Option<Host>,
     icons: IconCache,
-    armed: Option<String>,
+    armed: Option<(String, Instant)>,
     last_query: Option<String>,
     last_sent: Option<(String, bool, u64)>,
 }
@@ -146,7 +148,11 @@ impl ExtensionProvider {
     }
 
     fn detail_for(&self, key: &str, detail: &str) -> String {
-        if self.armed.as_deref() == Some(key) {
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|(armed_key, _)| armed_key == key)
+        {
             CONFIRM_DETAIL.into()
         } else {
             detail.into()
@@ -171,16 +177,30 @@ impl ExtensionProvider {
     }
 
     fn confirmed(&mut self, key: &str, confirm: bool) -> bool {
-        let armed = self.armed.as_deref() == Some(key);
-        if !armed {
+        self.confirmed_at(key, confirm, Instant::now())
+    }
+
+    fn confirmed_at(&mut self, key: &str, confirm: bool, now: Instant) -> bool {
+        let armed_at = self
+            .armed
+            .as_ref()
+            .filter(|(armed_key, _)| armed_key == key)
+            .map(|(_, armed_at)| *armed_at);
+        if !confirm {
             self.armed = None;
+            return false;
         }
-        if confirm && !armed {
-            self.armed = Some(key.into());
-            true
-        } else {
-            self.armed = None;
-            false
+
+        match armed_at {
+            None => {
+                self.armed = Some((key.into(), now));
+                true
+            }
+            Some(armed_at) if now.duration_since(armed_at) < CONFIRM_DELAY => true,
+            Some(_) => {
+                self.armed = None;
+                false
+            }
         }
     }
 
@@ -457,6 +477,8 @@ mod tests {
             provider.search("Danger", &context)[0].detail,
             CONFIRM_DETAIL
         );
+        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        provider.armed = Some((key.clone(), Instant::now() - Duration::from_millis(300)));
         assert!(matches!(provider.activate(&key, &context), Effect::Hide));
         assert!(provider.armed.is_none());
 
@@ -471,6 +493,22 @@ mod tests {
             provider.activate(MODE_KEY, &context),
             Effect::Enter("test")
         ));
+        assert!(provider.armed.is_none());
+    }
+
+    #[test]
+    fn confirmation_waits_300ms_before_accepting_second_press() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        let notify = Notify::new();
+        let config = Config::default();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let mut provider = ExtensionProvider::new(test_manifest(Vec::new()), notify, icons);
+        let start = Instant::now();
+
+        assert!(provider.confirmed_at("confirm", true, start));
+        assert!(provider.confirmed_at("confirm", true, start + Duration::from_millis(299)));
+        assert!(provider.armed.is_some());
+        assert!(!provider.confirmed_at("confirm", true, start + Duration::from_millis(300)));
         assert!(provider.armed.is_none());
     }
 
