@@ -678,6 +678,10 @@ fn handle_line(
             };
             clipboard::copy_text(copy.text, copy.sensitive);
         }
+        "type" => match message.get("text").and_then(Value::as_str) {
+            Some(text) => crate::typing::type_text(text.to_owned()),
+            None => eprintln!("flint: malformed type message from extension {name}"),
+        },
         _ => {}
     }
 }

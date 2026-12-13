@@ -192,6 +192,11 @@ impl Handle {
         }));
     }
 
+    /// Types `text` into the window that has the keyboard once the launcher has closed.
+    pub fn type_text(&self, text: &str) {
+        self.send(json!({"type": "type", "text": text}));
+    }
+
     pub fn copy_file(&self, path: &str, mime: &str) {
         self.send(json!({
             "type": "copy",
@@ -810,11 +815,12 @@ mod tests {
             handle.changed();
             handle.copy("text", true);
             handle.copy_file("/tmp/preview.gif", "image/gif");
+            handle.type_text("typed");
         }
     }
 
     #[test]
-    fn handle_writes_changed_and_copy_messages() {
+    fn handle_writes_changed_copy_and_type_messages() {
         let writer = SharedWriter::default();
         run_with(
             HandleExtension,
@@ -829,6 +835,8 @@ mod tests {
         assert_eq!(messages[1]["sensitive"], true);
         assert_eq!(messages[2]["path"], "/tmp/preview.gif");
         assert_eq!(messages[2]["mime"], "image/gif");
+        assert_eq!(messages[3]["type"], "type");
+        assert_eq!(messages[3]["text"], "typed");
     }
 
     #[test]

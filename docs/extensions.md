@@ -126,6 +126,7 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
 {"type":"changed"}
 {"type":"copy","text":"hunter2","sensitive":true}
 {"type":"copy","path":"/home/user/.cache/flint/gifs/hello-md.gif","mime":"image/gif"}
+{"type":"type","text":"🙂"}
 ```
 
 - `results` answers `query` with the same `id`. Answers to older ids are dropped.
@@ -140,6 +141,8 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
 - `copy` puts `text` on the clipboard. With `sensitive: true` it is marked as a password
   (`x-kde-passwordManagerHint: secret`), so clipboard history skips it. Image copies may
   instead specify an absolute `path` and `mime`; Flint accepts `image/*` files up to 20 MiB.
+- `type` types `text` into the window that has the keyboard once the launcher has closed,
+  so send it with a `done` whose effect is `"hide"`. It needs `wtype` on the `PATH`.
 
 ### Items
 
@@ -339,8 +342,9 @@ class MyExtension(Extension):
 MyExtension().run()
 ```
 
-Use `self.changed()` to announce background state changes and `self.copy(text,
-sensitive=False)` to copy text. For text actions, override `on_text_targets(action, text)`
+Use `self.changed()` to announce background state changes, `self.copy(text,
+sensitive=False)` to copy text and `self.type_text(text)` to type it into the window
+under the launcher. For text actions, override `on_text_targets(action, text)`
 (a list of `{"key", "title", "detail"}` dicts) and `on_text_action(action, text, target)`,
 which returns an effect or `("query", text)`. The helper runs query handlers separately from its input
 reader, keeps only the newest pending query, and echoes each query's `id` in its results.

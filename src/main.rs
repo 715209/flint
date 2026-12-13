@@ -15,6 +15,7 @@ mod search;
 mod selector;
 mod text;
 mod theme;
+mod typing;
 mod ui;
 mod usage;
 

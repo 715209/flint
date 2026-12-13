@@ -36,6 +36,9 @@ class Extension:
     def copy(self, text, sensitive=False):
         self._send({"type": "copy", "text": text, "sensitive": sensitive})
 
+    def type_text(self, text):
+        self._send({"type": "type", "text": text})
+
     def run(self):
         self._output_lock = threading.Lock()
         self._query_condition = threading.Condition()
