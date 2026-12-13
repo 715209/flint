@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::apps;
 use crate::providers::{Context, Effect, Icon, Item, Mode, Notify, Provider};
@@ -7,7 +9,7 @@ use crate::providers::{Context, Effect, Icon, Item, Mode, Notify, Provider};
 use crate::search::Match;
 use crate::search::Matcher;
 
-use super::host::{Host, ProcessItem};
+use super::host::{Host, ProcessItem, Snapshot};
 use super::icon_cache::IconCache;
 use super::manifest::{Command, Manifest};
 
@@ -15,6 +17,7 @@ const MODE_KEY: &str = "\0extension-mode";
 const COMMAND_KEY_PREFIX: &str = "\0extension-command:";
 const ITEM_KEY_PREFIX: &str = "\0extension-item:";
 const CONFIRM_DETAIL: &str = "Press Enter again to confirm";
+const CONFIRM_DELAY: Duration = Duration::from_millis(300);
 
 static INTERNER: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 
@@ -22,13 +25,22 @@ pub struct ExtensionProvider {
     manifest: Manifest,
     host: Option<Host>,
     icons: IconCache,
-    armed: Option<String>,
+    armed: Option<(String, Instant)>,
     last_query: Option<String>,
     last_sent: Option<(String, bool, u64)>,
 }
 
 impl ExtensionProvider {
     pub fn new(manifest: Manifest, notify: Notify, icons: IconCache) -> Self {
+        Self::with_bundled_dir(manifest, notify, icons, super::manifest::bundled_dir())
+    }
+
+    fn with_bundled_dir(
+        manifest: Manifest,
+        notify: Notify,
+        icons: IconCache,
+        bundled_dir: Option<PathBuf>,
+    ) -> Self {
         let command_icons = manifest
             .commands
             .iter()
@@ -42,7 +54,7 @@ impl ExtensionProvider {
                 }
             });
         }
-        let host = Host::new(&manifest, notify.clone(), icons.clone());
+        let host = Host::new(&manifest, notify.clone(), icons.clone(), bundled_dir);
         Self {
             manifest,
             host,
@@ -136,7 +148,11 @@ impl ExtensionProvider {
     }
 
     fn detail_for(&self, key: &str, detail: &str) -> String {
-        if self.armed.as_deref() == Some(key) {
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|(armed_key, _)| armed_key == key)
+        {
             CONFIRM_DETAIL.into()
         } else {
             detail.into()
@@ -161,16 +177,30 @@ impl ExtensionProvider {
     }
 
     fn confirmed(&mut self, key: &str, confirm: bool) -> bool {
-        let armed = self.armed.as_deref() == Some(key);
-        if !armed {
+        self.confirmed_at(key, confirm, Instant::now())
+    }
+
+    fn confirmed_at(&mut self, key: &str, confirm: bool, now: Instant) -> bool {
+        let armed_at = self
+            .armed
+            .as_ref()
+            .filter(|(armed_key, _)| armed_key == key)
+            .map(|(_, armed_at)| *armed_at);
+        if !confirm {
             self.armed = None;
+            return false;
         }
-        if confirm && !armed {
-            self.armed = Some(key.into());
-            true
-        } else {
-            self.armed = None;
-            false
+
+        match armed_at {
+            None => {
+                self.armed = Some((key.into(), now));
+                true
+            }
+            Some(armed_at) if now.duration_since(armed_at) < CONFIRM_DELAY => true,
+            Some(_) => {
+                self.armed = None;
+                false
+            }
         }
     }
 
@@ -209,7 +239,13 @@ impl ExtensionProvider {
             return Effect::Stay;
         }
         match self.host.as_mut().and_then(|host| host.activate(item_key)) {
-            Some(effect) => self.map_effect(&effect),
+            Some(effect) => {
+                let effect = self.map_effect(&effect);
+                if matches!(effect, Effect::Stay) {
+                    self.last_sent = None;
+                }
+                effect
+            }
             None => Effect::Hide,
         }
     }
@@ -226,6 +262,9 @@ impl ExtensionProvider {
 impl Provider for ExtensionProvider {
     fn search(&mut self, query: &str, _cx: &Context<'_>) -> Vec<Item> {
         self.query_changed(query);
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
         let mut matcher = Matcher::new(query);
         let mut rows = self
             .manifest
@@ -248,7 +287,9 @@ impl Provider for ExtensionProvider {
                 host.query(query, false);
             }
             let latest_id = self.host.as_ref().map_or(0, Host::latest_id);
-            if let Some(snapshot) = self.host.as_ref().and_then(Host::snapshot) {
+            if let Some(snapshot) =
+                snapshot_for_mode(self.host.as_ref().and_then(Host::snapshot), false)
+            {
                 rows.extend(snapshot.items.into_iter().filter_map(|item| {
                     self.process_item(item, &mut matcher, false, snapshot.id == latest_id)
                 }));
@@ -272,7 +313,8 @@ impl Provider for ExtensionProvider {
         {
             host.query(query, true);
         }
-        let Some(snapshot) = self.host.as_ref().and_then(Host::snapshot) else {
+        let Some(snapshot) = snapshot_for_mode(self.host.as_ref().and_then(Host::snapshot), true)
+        else {
             return Vec::new();
         };
         let mut matcher = Matcher::new(query);
@@ -317,6 +359,10 @@ fn intern(value: String) -> &'static str {
     let value = Box::leak(value.into_boxed_str());
     strings.insert(value);
     value
+}
+
+fn snapshot_for_mode(snapshot: Option<Snapshot>, mode: bool) -> Option<Snapshot> {
+    snapshot.filter(|snapshot| snapshot.mode == mode)
 }
 
 #[cfg(test)]
@@ -376,6 +422,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_main_search_has_no_extension_rows() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        let notify = Notify::new();
+        let config = Config::default();
+        let context = test_context(&config);
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let mut provider =
+            ExtensionProvider::new(test_manifest(vec![command(false)]), notify, icons);
+
+        assert!(provider.search(" \t ", &context).is_empty());
+    }
+
+    #[test]
+    fn snapshots_are_only_used_for_their_query_mode() {
+        let main_search = Snapshot {
+            id: 1,
+            mode: false,
+            items: Vec::new(),
+        };
+        let mode_search = Snapshot {
+            id: 2,
+            mode: true,
+            items: Vec::new(),
+        };
+
+        assert!(snapshot_for_mode(Some(main_search.clone()), false).is_some());
+        assert!(snapshot_for_mode(Some(main_search), true).is_none());
+        assert!(snapshot_for_mode(Some(mode_search.clone()), true).is_some());
+        assert!(snapshot_for_mode(Some(mode_search), false).is_none());
+    }
+
+    #[test]
     fn scoreless_items_are_rematched_against_the_current_query() {
         let matching = scoreless_match("helo", "Hello world").unwrap();
         let stale = scoreless_match("xyz", "Hello world");
@@ -399,6 +477,8 @@ mod tests {
             provider.search("Danger", &context)[0].detail,
             CONFIRM_DETAIL
         );
+        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        provider.armed = Some((key.clone(), Instant::now() - Duration::from_millis(300)));
         assert!(matches!(provider.activate(&key, &context), Effect::Hide));
         assert!(provider.armed.is_none());
 
@@ -413,6 +493,22 @@ mod tests {
             provider.activate(MODE_KEY, &context),
             Effect::Enter("test")
         ));
+        assert!(provider.armed.is_none());
+    }
+
+    #[test]
+    fn confirmation_waits_300ms_before_accepting_second_press() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        let notify = Notify::new();
+        let config = Config::default();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let mut provider = ExtensionProvider::new(test_manifest(Vec::new()), notify, icons);
+        let start = Instant::now();
+
+        assert!(provider.confirmed_at("confirm", true, start));
+        assert!(provider.confirmed_at("confirm", true, start + Duration::from_millis(299)));
+        assert!(provider.armed.is_some());
+        assert!(!provider.confirmed_at("confirm", true, start + Duration::from_millis(300)));
         assert!(provider.armed.is_none());
     }
 
@@ -513,7 +609,9 @@ mod tests {
             commands: Vec::new(),
             settings: serde_json::json!({}),
         };
-        let mut provider = ExtensionProvider::new(manifest, notify.clone(), icons);
+        let bundled_dir = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions"));
+        let mut provider =
+            ExtensionProvider::with_bundled_dir(manifest, notify.clone(), icons, bundled_dir);
 
         let mut changes = crate::providers::changes();
         let (send, receive) = mpsc::channel();
@@ -541,5 +639,8 @@ mod tests {
             provider.activate(&ExtensionProvider::item_key("hello-result"), &context),
             Effect::Stay
         ));
+        assert!(provider.last_sent.is_none());
+        provider.search("hello", &context);
+        assert_eq!(provider.host.as_ref().unwrap().latest_id(), 2);
     }
 }

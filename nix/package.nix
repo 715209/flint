@@ -1,10 +1,8 @@
 {
   lib,
   rustPlatform,
-  makeWrapper,
   patchelf,
   pkg-config,
-  python3,
   wayland,
   libxkbcommon,
   vulkan-loader,
@@ -33,14 +31,16 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../src
       ../assets
+      ../crates
       ../extensions
     ];
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+  cargoBuildFlags = [ "--workspace" ];
+  cargoTestFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
-    makeWrapper
     patchelf
     pkg-config
   ];
@@ -52,11 +52,11 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     mkdir -p $out/share/flint/extensions
     cp -R extensions/. $out/share/flint/extensions/
+    rm -f $out/bin/flint-ext-hello
   '';
 
   postFixup = ''
     patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/flint
-    wrapProgram $out/bin/flint --prefix PATH : ${lib.makeBinPath [ python3 ]}
   '';
 
   passthru = { inherit runtimeLibs; };

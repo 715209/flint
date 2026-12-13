@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,12 +36,15 @@ pub struct ProcessItem {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub id: u64,
+    pub mode: bool,
     pub items: Vec<ProcessItem>,
 }
 
 #[derive(Default)]
 struct State {
+    generation: u64,
     latest_id: u64,
+    latest_mode: bool,
     changed_generation: u64,
     snapshot: Option<Snapshot>,
     done_count: u64,
@@ -53,6 +57,7 @@ pub struct Host {
     name: &'static str,
     command: Vec<String>,
     directory: PathBuf,
+    bundled_dir: Option<PathBuf>,
     settings: Value,
     notify: Notify,
     icons: IconCache,
@@ -63,32 +68,84 @@ pub struct Host {
 }
 
 struct RunningProcess {
+    child: Option<Child>,
     pid: u32,
     alive: Arc<AtomicBool>,
     sender: mpsc::Sender<Value>,
 }
 
+struct SpawnContext {
+    name: &'static str,
+    settings: Value,
+    bundled_dir: Option<PathBuf>,
+    generation: u64,
+    state: SharedState,
+    notify: Notify,
+    icons: IconCache,
+}
+
 impl Drop for RunningProcess {
     fn drop(&mut self) {
-        if !self.alive.load(Ordering::Acquire) {
+        let Some(child) = self.child.take() else {
             return;
-        }
-        let process_group = -(self.pid as i32);
+        };
+        let pid = self.pid as i32;
         unsafe {
-            libc::kill(process_group, libc::SIGTERM);
+            libc::kill(-pid, libc::SIGTERM);
         }
         let alive = self.alive.clone();
-        let pid = self.pid as i32;
-        let _ = std::thread::Builder::new()
+        let worker_alive = alive.clone();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (child_sender, child_receiver) = mpsc::sync_channel(1);
+        let stop_thread = std::thread::Builder::new()
             .name("flint-extension-stop".into())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(500));
-                if alive.load(Ordering::Acquire) {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+                if let Ok(child) = child_receiver.recv() {
+                    stop_child(child, pid, worker_alive, deadline);
                 }
             });
+        match stop_thread {
+            Ok(_) => {
+                if let Err(error) = child_sender.send(child) {
+                    stop_child(error.0, pid, alive, deadline);
+                }
+            }
+            Err(error) => {
+                eprintln!("flint: cannot start extension stop thread for pid {pid}: {error}");
+                stop_child(child, pid, alive, deadline);
+            }
+        }
+    }
+}
+
+fn stop_child(mut child: Child, pid: i32, alive: Arc<AtomicBool>, deadline: Instant) {
+    loop {
+        let child_exited = match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!("flint: cannot check extension process {pid} while stopping: {error}");
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                break;
+            }
+        };
+        if child_exited && !alive.load(Ordering::Acquire) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            if !child_exited || alive.load(Ordering::Acquire) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Err(error) = child.wait() {
+        eprintln!("flint: cannot reap extension process {pid}: {error}");
     }
 }
 
@@ -112,12 +169,18 @@ struct CopyText {
 }
 
 impl Host {
-    pub fn new(manifest: &Manifest, notify: Notify, icons: IconCache) -> Option<Self> {
+    pub fn new(
+        manifest: &Manifest,
+        notify: Notify,
+        icons: IconCache,
+        bundled_dir: Option<PathBuf>,
+    ) -> Option<Self> {
         let command = manifest.exec.clone()?;
         let mut host = Self {
             name: manifest.name,
             command,
             directory: manifest.path.clone(),
+            bundled_dir,
             settings: manifest.settings.clone(),
             notify,
             icons,
@@ -134,11 +197,11 @@ impl Host {
         self.ensure_running();
         self.next_id += 1;
         let id = self.next_id;
-        self.state
-            .0
-            .lock()
-            .expect("extension state lock poisoned")
-            .latest_id = id;
+        {
+            let mut state = self.state.0.lock().expect("extension state lock poisoned");
+            state.latest_id = id;
+            state.latest_mode = mode;
+        }
         self.send(json!({
             "type": "query",
             "id": id,
@@ -148,6 +211,12 @@ impl Host {
     }
 
     pub fn shown(&mut self) {
+        self.next_id += 1;
+        {
+            let mut state = self.state.0.lock().expect("extension state lock poisoned");
+            state.latest_id = self.next_id;
+            state.snapshot = None;
+        }
         self.ensure_running();
         self.send(json!({"type": "shown"}));
     }
@@ -206,14 +275,25 @@ impl Host {
     }
 
     fn ensure_running(&mut self) {
-        if self
-            .running
-            .as_ref()
-            .is_some_and(|process| process.alive.load(Ordering::Acquire))
-        {
+        let running = self.running.as_mut().is_some_and(|process| {
+            process
+                .child
+                .as_mut()
+                .is_some_and(|child| match child.try_wait() {
+                    Ok(None) => process.alive.load(Ordering::Acquire),
+                    Ok(Some(_)) => false,
+                    Err(error) => {
+                        eprintln!("flint: cannot check extension {}: {error}", self.name);
+                        false
+                    }
+                })
+        });
+        if running {
             return;
         }
-        self.running.take();
+        if self.running.take().is_some() {
+            self.next_generation();
+        }
         if self
             .last_spawn
             .is_some_and(|last| last.elapsed() < RESTART_INTERVAL)
@@ -221,31 +301,52 @@ impl Host {
             return;
         }
         self.last_spawn = Some(Instant::now());
+        let generation = self.next_generation();
         match spawn(
             &self.command,
             &self.directory,
-            self.name,
-            &self.settings,
-            self.state.clone(),
-            self.notify.clone(),
-            self.icons.clone(),
+            SpawnContext {
+                name: self.name,
+                settings: self.settings.clone(),
+                bundled_dir: self.bundled_dir.clone(),
+                generation,
+                state: self.state.clone(),
+                notify: self.notify.clone(),
+                icons: self.icons.clone(),
+            },
         ) {
             Ok(process) => self.running = Some(process),
             Err(error) => eprintln!("flint: cannot start extension {}: {error}", self.name),
         }
+    }
+
+    fn next_generation(&self) -> u64 {
+        let mut state = self.state.0.lock().expect("extension state lock poisoned");
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
     }
 }
 
 fn spawn(
     argv: &[String],
     directory: &Path,
-    name: &'static str,
-    settings: &Value,
-    state: SharedState,
-    notify: Notify,
-    icons: IconCache,
+    context: SpawnContext,
 ) -> std::io::Result<RunningProcess> {
-    let mut command = Command::new(&argv[0]);
+    let SpawnContext {
+        name,
+        settings,
+        bundled_dir,
+        generation,
+        state,
+        notify,
+        icons,
+    } = context;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let executable =
+        resolve_executable(&argv[0], directory, exe_dir.as_deref(), is_executable_file);
+    let mut command = Command::new(executable);
     command
         .args(&argv[1..])
         .current_dir(directory)
@@ -254,7 +355,16 @@ fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
-    if let Some(path) = python_path() {
+    unsafe {
+        command.pre_exec(|| {
+            #[cfg(target_os = "linux")]
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if let Some(path) = python_path(bundled_dir.as_deref()) {
         command.env("PYTHONPATH", path);
     }
     let mut child = command.spawn()?;
@@ -278,8 +388,43 @@ fn spawn(
     let reader_alive = alive.clone();
     std::thread::Builder::new()
         .name(format!("flint-ext-read-{name}"))
-        .spawn(move || reader_loop(stdout, child, name, state, notify, icons, reader_alive))?;
-    Ok(RunningProcess { pid, alive, sender })
+        .spawn(move || reader_loop(stdout, name, generation, state, notify, icons, reader_alive))?;
+    Ok(RunningProcess {
+        child: Some(child),
+        pid,
+        alive,
+        sender,
+    })
+}
+
+fn resolve_executable(
+    program: &str,
+    extension_dir: &Path,
+    exe_dir: Option<&Path>,
+    is_executable: impl FnOnce(&Path) -> bool,
+) -> PathBuf {
+    let program_path = Path::new(program);
+    if program.contains('/') {
+        if program_path.is_absolute() {
+            program_path.to_path_buf()
+        } else {
+            extension_dir.join(program_path)
+        }
+    } else if let Some(exe_dir) = exe_dir {
+        let candidate = exe_dir.join(program);
+        if is_executable(&candidate) {
+            candidate
+        } else {
+            program_path.to_path_buf()
+        }
+    } else {
+        program_path.to_path_buf()
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 fn writer_loop(mut stdin: impl Write, receiver: mpsc::Receiver<Value>, name: &'static str) {
@@ -297,8 +442,8 @@ fn writer_loop(mut stdin: impl Write, receiver: mpsc::Receiver<Value>, name: &'s
 
 fn reader_loop(
     stdout: impl std::io::Read,
-    mut child: Child,
     name: &'static str,
+    generation: u64,
     state: SharedState,
     notify: Notify,
     icons: IconCache,
@@ -310,15 +455,12 @@ fn reader_loop(
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
-            Ok(_) => handle_line(&line, name, &state, &notify, &icons),
+            Ok(_) => handle_line(&line, name, generation, &state, &notify, &icons),
             Err(error) => {
                 eprintln!("flint: cannot read from extension {name}: {error}");
                 break;
             }
         }
-    }
-    if let Err(error) = child.wait() {
-        eprintln!("flint: cannot wait for extension {name}: {error}");
     }
     alive.store(false, Ordering::Release);
 }
@@ -326,10 +468,20 @@ fn reader_loop(
 fn handle_line(
     line: &str,
     name: &'static str,
+    generation: u64,
     state: &SharedState,
     notify: &Notify,
     icons: &IconCache,
 ) {
+    if state
+        .0
+        .lock()
+        .expect("extension state lock poisoned")
+        .generation
+        != generation
+    {
+        return;
+    }
     let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(error) => {
@@ -353,19 +505,15 @@ fn handle_line(
                     return;
                 }
             };
-            if state
-                .0
-                .lock()
-                .expect("extension state lock poisoned")
-                .latest_id
-                != results.id
-            {
+            let current = state.0.lock().expect("extension state lock poisoned");
+            if current.generation != generation || current.latest_id != results.id {
                 return;
             }
+            drop(current);
             for item in &results.items {
                 icons.resolve(item.icon.as_deref());
             }
-            if accept_results(state, results.id, results.items) {
+            if accept_results(state, generation, results.id, results.items) {
                 notify.changed();
             }
         }
@@ -380,16 +528,20 @@ fn handle_line(
                 }
             };
             let mut current = state.0.lock().expect("extension state lock poisoned");
+            if current.generation != generation {
+                return;
+            }
             current.done_effect = done.effect.unwrap_or_else(|| "hide".into());
             current.done_count += 1;
             state.1.notify_all();
         }
         "changed" => {
-            state
-                .0
-                .lock()
-                .expect("extension state lock poisoned")
-                .changed_generation += 1;
+            let mut current = state.0.lock().expect("extension state lock poisoned");
+            if current.generation != generation {
+                return;
+            }
+            current.changed_generation += 1;
+            drop(current);
             notify.changed();
         }
         "copy" => {
@@ -406,33 +558,25 @@ fn handle_line(
     }
 }
 
-fn accept_results(state: &SharedState, id: u64, items: Vec<ProcessItem>) -> bool {
+fn accept_results(state: &SharedState, generation: u64, id: u64, items: Vec<ProcessItem>) -> bool {
     let mut current = state.0.lock().expect("extension state lock poisoned");
-    if current.latest_id != id {
+    if current.generation != generation || current.latest_id != id {
         return false;
     }
-    current.snapshot = Some(Snapshot { id, items });
+    current.snapshot = Some(Snapshot {
+        id,
+        mode: current.latest_mode,
+        items,
+    });
     true
 }
 
-fn python_path() -> Option<std::ffi::OsString> {
-    let lib = bundled_lib_dir()?;
-    let mut paths = vec![lib];
+fn python_path(bundled_dir: Option<&Path>) -> Option<std::ffi::OsString> {
+    let mut paths = vec![bundled_dir?.join("lib")];
     if let Some(current) = std::env::var_os("PYTHONPATH") {
         paths.extend(std::env::split_paths(&current));
     }
     std::env::join_paths(paths).ok()
-}
-
-fn bundled_lib_dir() -> Option<PathBuf> {
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("share/flint/extensions/lib")));
-    if let Some(path) = bundled.filter(|path| path.is_dir()) {
-        return Some(path);
-    }
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("extensions/lib");
-    path.is_dir().then_some(path)
 }
 
 #[cfg(test)]
@@ -455,14 +599,206 @@ mod tests {
     #[test]
     fn drops_stale_result_ids() {
         let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
-        state.0.lock().unwrap().latest_id = 2;
+        {
+            let mut current = state.0.lock().unwrap();
+            current.generation = 2;
+            current.latest_id = 2;
+            current.latest_mode = true;
+        }
 
-        assert!(!accept_results(&state, 1, vec![item("stale")]));
+        assert!(!accept_results(
+            &state,
+            1,
+            2,
+            vec![item("stale generation")]
+        ));
+        assert!(!accept_results(&state, 2, 1, vec![item("stale id")]));
         assert!(state.0.lock().unwrap().snapshot.is_none());
-        assert!(accept_results(&state, 2, vec![item("current")]));
+        assert!(accept_results(&state, 2, 2, vec![item("current")]));
+        let snapshot = state.0.lock().unwrap().snapshot.clone().unwrap();
+        assert_eq!(snapshot.items[0].key, "current");
+        assert!(snapshot.mode);
+
+        {
+            let mut current = state.0.lock().unwrap();
+            current.latest_id = 3;
+            current.latest_mode = false;
+        }
+        assert!(accept_results(&state, 2, 3, vec![item("main")]));
+        assert!(!state.0.lock().unwrap().snapshot.as_ref().unwrap().mode);
+    }
+
+    #[test]
+    fn shown_discards_previous_snapshot_and_invalidates_old_query() {
+        let config = crate::config::Config::default();
+        let notify = Notify::new();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        {
+            let mut current = state.0.lock().unwrap();
+            current.latest_id = 3;
+            current.snapshot = Some(Snapshot {
+                id: 3,
+                mode: true,
+                items: vec![item("previous")],
+            });
+        }
+        let mut host = Host {
+            name: "shown-test",
+            command: Vec::new(),
+            directory: PathBuf::from("."),
+            bundled_dir: None,
+            settings: serde_json::json!({}),
+            notify,
+            icons,
+            state: state.clone(),
+            next_id: 3,
+            last_spawn: Some(Instant::now()),
+            running: None,
+        };
+
+        host.shown();
+
+        assert!(host.snapshot().is_none());
+        assert_eq!(host.latest_id(), 4);
+        assert!(!accept_results(&state, 0, 3, vec![item("late previous")]));
+        assert!(host.snapshot().is_none());
+    }
+
+    #[test]
+    fn respawns_after_child_exit_while_grandchild_holds_stdout() {
+        let config = crate::config::Config::default();
+        let notify = Notify::new();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let manifest = Manifest {
+            name: "sleeping-grandchild",
+            title: "Sleeping grandchild",
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            exec: Some(vec!["sh".into(), "-c".into(), "sleep 30 & exit 0".into()]),
+            search: false,
+            mode: false,
+            commands: Vec::new(),
+            settings: serde_json::json!({}),
+        };
+        let mut host = Host::new(&manifest, notify, icons, None).unwrap();
+        let first_pid = host.running.as_ref().unwrap().pid;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if host
+                .running
+                .as_mut()
+                .unwrap()
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "extension child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.running.as_ref().unwrap().alive.load(Ordering::Acquire));
+
+        host.ensure_running();
+        assert!(host.running.is_none());
+
+        host.last_spawn = Some(Instant::now() - RESTART_INTERVAL);
+        host.ensure_running();
+        assert_ne!(host.running.as_ref().unwrap().pid, first_pid);
+    }
+
+    #[test]
+    fn dropping_running_process_reaps_an_exited_child() {
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let wait_result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(wait_result, 0);
+
+        drop(RunningProcess {
+            child: Some(child),
+            pid,
+            alive: Arc::new(AtomicBool::new(false)),
+            sender: mpsc::channel().0,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let wait_result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if wait_result == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+                break;
+            }
+            assert!(Instant::now() < deadline, "extension child was not reaped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn resolves_bundled_executable_before_path() {
+        let extension_dir = Path::new("/home/user/extensions/hello");
+        let exe_dir = Path::new("/opt/flint/bin");
+        let bundled = exe_dir.join("flint-ext-hello");
+
         assert_eq!(
-            state.0.lock().unwrap().snapshot.as_ref().unwrap().items[0].key,
-            "current"
+            resolve_executable(
+                "flint-ext-hello",
+                extension_dir,
+                Some(exe_dir),
+                |candidate| candidate == bundled
+            ),
+            bundled
         );
+        assert_eq!(
+            resolve_executable("flint-ext-hello", extension_dir, Some(exe_dir), |_| false),
+            PathBuf::from("flint-ext-hello")
+        );
+        assert_eq!(
+            resolve_executable("bin/hello", extension_dir, Some(exe_dir), |_| panic!(
+                "relative paths with a slash do not use the exe directory"
+            )),
+            extension_dir.join("bin/hello")
+        );
+        assert_eq!(
+            resolve_executable("/usr/bin/hello", extension_dir, Some(exe_dir), |_| panic!(
+                "absolute paths do not use the exe directory"
+            )),
+            PathBuf::from("/usr/bin/hello")
+        );
+    }
+
+    #[test]
+    fn python_path_prepends_lib_beside_the_extensions_directory() {
+        let bundled_dir = Path::new("/opt/flint/share/flint/extensions");
+        let path = python_path(Some(bundled_dir)).unwrap();
+        let paths = std::env::split_paths(&path).collect::<Vec<_>>();
+
+        assert_eq!(paths.first(), Some(&bundled_dir.join("lib")));
     }
 }
