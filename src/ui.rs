@@ -43,10 +43,6 @@ const FADE_RISE: f32 = 6.0;
 const SELECTION_SLIDE: Duration = Duration::from_millis(70);
 
 const INTER: Font = Font::with_name("Inter");
-const INTER_MEDIUM: Font = Font {
-    weight: font::Weight::Medium,
-    ..INTER
-};
 const INTER_SEMIBOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..INTER
@@ -64,7 +60,6 @@ pub fn run() -> Result<(), iced_layershell::Error> {
         ..Default::default()
     })
     .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
-    .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
     .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
     .default_font(INTER)
     .antialiasing(true)
@@ -86,6 +81,7 @@ enum Message {
     Select(usize),
     Activate,
     Hide,
+    WindowOpened,
     WindowClosed(window::Id),
     Frame(Instant),
 }
@@ -153,6 +149,7 @@ impl Flint {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             Subscription::run(ipc_commands).map(Message::Ipc),
+            window::open_events().map(|_| Message::WindowOpened),
             window::close_events().map(Message::WindowClosed),
         ];
         if self.window.is_some() {
@@ -204,6 +201,7 @@ impl Flint {
             }
             Message::Activate => self.activate(),
             Message::Hide => self.hide(),
+            Message::WindowOpened => operation::focus(INPUT_ID),
             Message::WindowClosed(id) => {
                 if self.window == Some(id) {
                     self.window = None;
@@ -247,7 +245,7 @@ impl Flint {
             namespace: Some("flint".into()),
         });
         self.window = Some(id);
-        Task::batch([open, operation::focus(INPUT_ID)])
+        open
     }
 
     fn hide(&mut self) -> Task<Message> {
@@ -345,9 +343,10 @@ impl Flint {
             svg(self.search_icon.clone())
                 .width(20)
                 .height(20)
-                .opacity(0.5 * fade)
+                .opacity(fade)
                 .style(move |_, _| svg::Style {
-                    color: Some(p.text)
+                    // Blended by hand: the svg color filter ignores alpha.
+                    color: Some(mix(p.panel, p.text, 0.5))
                 }),
             text_input("Search", &self.query)
                 .id(INPUT_ID)
@@ -393,7 +392,9 @@ impl Flint {
                         ..Default::default()
                     }),
             )
-            .padding(Padding::ZERO.top(self.highlight_y()));
+            .padding(Padding::ZERO.top(self.highlight_y()))
+            // The first layer of a stack decides its size.
+            .height(self.rows.len().min(visible) as f32 * ROW_HEIGHT);
             stack![
                 highlight,
                 column(
@@ -525,6 +526,14 @@ fn divider<'a>(color: Color) -> Element<'a, Message> {
             ..Default::default()
         })
         .into()
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+    )
 }
 
 fn ease_out(t: f32) -> f32 {
