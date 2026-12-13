@@ -579,11 +579,7 @@ impl Gifs {
                 return;
             }
             let path = free_path(&folder, &entry.slug, &ext);
-            let saved = if cached.is_file() {
-                fs::copy(&cached, &path).is_ok()
-            } else {
-                download_media(&url, &path)
-            };
+            let saved = download_media(&url, &cached) && fs::copy(&cached, &path).is_ok();
             if !saved {
                 let _ = fs::remove_file(&path);
                 eprintln!("flint-ext-gifs: cannot save {}", path.display());
