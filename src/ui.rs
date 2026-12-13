@@ -32,15 +32,22 @@ use crate::grid::{GRID_GAP, GridMetrics, LIST_PADDING, ROW_HEIGHT, grid_metrics}
 use crate::history::History;
 use crate::ipc;
 use crate::providers::dmenu::{self, Dmenu};
-use crate::providers::{self, Context, Effect, Icon, Layout, Notify, Provider, Shortcut};
+use crate::providers::{self, Action, Context, Effect, Icon, Layout, Notify, Provider, Shortcut};
 use crate::results::{self, Row, Target};
 use crate::screenshot::{self, Kind};
+use crate::search::Matcher;
 use crate::selector::{self, Selector};
 use crate::theme::Palette;
 
 const INPUT_ID: &str = "query";
-const INPUT_HEIGHT: f32 = 54.0;
-const FOOTER_HEIGHT: f32 = 32.0;
+const TILE_WIDTH: f32 = 176.0;
+const TILE_HEIGHT: f32 = 150.0;
+const TILE_GAP: f32 = 10.0;
+const TILE_ICON: f32 = 48.0;
+const CARD_PADDING: f32 = 12.0;
+const HINTS_HEIGHT: f32 = 28.0;
+/// Space between the tiles and the list below them.
+const LIST_GAP: f32 = 12.0;
 /// Transparent space around the panel that the shadow is drawn into.
 const SHADOW_MARGIN: f32 = 32.0;
 /// Distance from the top of the screen to the panel.
@@ -93,6 +100,11 @@ enum Message {
     Query(String),
     Move(Movement),
     Select(usize),
+    SelectAction(usize),
+    /// Moves the keyboard to this tile.
+    Pane(Pane),
+    /// Steps back: closes the list, then leaves the action tile, then hides.
+    Back,
     /// Runs the selected row's action with this shortcut, or its first action.
     Activate(Option<Shortcut>),
     Hide,
@@ -116,8 +128,6 @@ enum Movement {
     Down,
     Left,
     Right,
-    TabPrevious,
-    TabNext,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +205,12 @@ fn preview_ticks(
     receiver.map(move |now| (generation, now)).boxed()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Subject,
+    Action,
+}
+
 struct Flint {
     config: Config,
     palette: Palette,
@@ -218,6 +234,13 @@ struct Flint {
     /// Windows as of the moment the launcher was shown.
     windows: Vec<WindowInfo>,
     query: String,
+    /// Which tile has the keyboard.
+    pane: Pane,
+    /// Filter typed into the action tile.
+    action_query: String,
+    action_selected: usize,
+    /// Whether the list under the tiles is showing.
+    list_open: bool,
     just_emptied: bool,
     rows: Vec<Row>,
     selected: usize,
@@ -257,6 +280,10 @@ impl Flint {
             selector: None,
             windows: Vec::new(),
             query: String::new(),
+            pane: Pane::Subject,
+            action_query: String::new(),
+            action_selected: 0,
+            list_open: false,
             just_emptied: false,
             rows: Vec::new(),
             selected: 0,
@@ -364,6 +391,12 @@ impl Flint {
                 }
                 Task::none()
             }
+            Message::Query(query) if self.pane == Pane::Action => {
+                self.just_emptied = !self.action_query.is_empty() && query.is_empty();
+                self.action_query = query;
+                self.action_selected = 0;
+                Task::none()
+            }
             Message::Query(query) => {
                 if query == self.query {
                     self.just_emptied = false;
@@ -377,6 +410,12 @@ impl Flint {
                 self.refresh();
                 Task::none()
             }
+            Message::LeaveMode if self.pane == Pane::Action => {
+                if !std::mem::take(&mut self.just_emptied) && self.action_query.is_empty() {
+                    self.pane = Pane::Subject;
+                }
+                Task::none()
+            }
             Message::LeaveMode => {
                 let just_emptied = std::mem::take(&mut self.just_emptied);
                 if !just_emptied
@@ -386,11 +425,49 @@ impl Flint {
                 {
                     self.clear_preview();
                     self.mode = None;
+                    self.reset_tiles();
                     self.query.clear();
                     self.selected = 0;
                     self.scroll = 0;
                     self.slide = None;
                     self.refresh();
+                }
+                Task::none()
+            }
+            Message::Pane(pane) => {
+                if pane != self.pane
+                    && (pane == Pane::Subject || self.rows.get(self.selected).is_some())
+                {
+                    self.set_pane(pane);
+                }
+                operation::focus(INPUT_ID)
+            }
+            Message::Back => {
+                if self.list_open && !self.list_pinned() {
+                    self.list_open = false;
+                    Task::none()
+                } else if self.pane == Pane::Action {
+                    self.set_pane(Pane::Subject);
+                    operation::focus(INPUT_ID)
+                } else {
+                    self.hide()
+                }
+            }
+            Message::Move(Movement::Down) if !self.list_open => {
+                self.list_open = true;
+                Task::none()
+            }
+            Message::Move(_) if !self.list_open => Task::none(),
+            Message::Move(movement) if self.pane == Pane::Action => {
+                let count = self.actions().len();
+                if count > 0 {
+                    let delta = match movement {
+                        Movement::Up => -1,
+                        Movement::Down => 1,
+                        Movement::Left | Movement::Right => return Task::none(),
+                    };
+                    self.action_selected =
+                        (self.action_selected as isize + delta).rem_euclid(count as isize) as usize;
                 }
                 Task::none()
             }
@@ -401,14 +478,14 @@ impl Flint {
                         let direction = match movement {
                             Movement::Up => GridDirection::Up,
                             Movement::Down => GridDirection::Down,
-                            Movement::Left | Movement::TabPrevious => GridDirection::Left,
-                            Movement::Right | Movement::TabNext => GridDirection::Right,
+                            Movement::Left => GridDirection::Left,
+                            Movement::Right => GridDirection::Right,
                         };
                         grid_move(self.selected, self.rows.len(), metrics.columns, direction)
                     } else {
                         let delta = match movement {
-                            Movement::Up | Movement::TabPrevious => -1,
-                            Movement::Down | Movement::TabNext => 1,
+                            Movement::Up => -1,
+                            Movement::Down => 1,
                             Movement::Left | Movement::Right => return Task::none(),
                         };
                         (self.selected as isize + delta).rem_euclid(self.rows.len() as isize)
@@ -427,6 +504,10 @@ impl Flint {
             }
             Message::Select(i) => {
                 self.selected = i;
+                self.activate(None)
+            }
+            Message::SelectAction(i) => {
+                self.action_selected = i;
                 self.activate(None)
             }
             Message::Activate(shortcut) if self.selector.is_none() => self.activate(shortcut),
@@ -551,6 +632,7 @@ impl Flint {
         self.query.clear();
         self.just_emptied = false;
         self.mode = mode;
+        self.reset_tiles();
         self.selected = 0;
         self.scroll = 0;
         self.slide = None;
@@ -592,6 +674,7 @@ impl Flint {
             if name.is_some() || reset {
                 self.clear_preview();
                 self.mode = mode;
+                self.reset_tiles();
                 self.query.clear();
                 self.just_emptied = false;
                 self.selected = 0;
@@ -702,9 +785,11 @@ impl Flint {
                 .and_then(|provider| provider.activate_empty(&self.query, &cx));
             return effect.map_or_else(Task::none, |effect| self.apply_effect(effect));
         };
-        let action = match shortcut {
-            None => row.actions.first(),
-            Some(_) => row.actions.iter().find(|a| a.shortcut == shortcut),
+        let action = match (shortcut, self.pane) {
+            (None, Pane::Subject) => row.actions.first(),
+            (None, Pane::Action) => self.actions().get(self.action_selected).copied(),
+            (Some(_), Pane::Subject) => row.actions.iter().find(|a| a.shortcut == shortcut),
+            (Some(_), Pane::Action) => None,
         };
         let Some(action) = action.map(|action| action.id) else {
             return Task::none();
@@ -747,8 +832,9 @@ impl Flint {
         match effect {
             Effect::Hide => self.hide(),
             Effect::Stay => {
+                self.set_pane(Pane::Subject);
                 self.refresh();
-                Task::none()
+                operation::focus(INPUT_ID)
             }
             Effect::Enter(name) => {
                 if let Some(index) = self
@@ -758,6 +844,7 @@ impl Flint {
                 {
                     self.clear_preview();
                     self.mode = Some(index);
+                    self.reset_tiles();
                     self.query.clear();
                     self.just_emptied = false;
                     self.selected = 0;
@@ -796,6 +883,43 @@ impl Flint {
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.keep_selection_visible();
         self.sync_preview();
+    }
+
+    /// Back to the subject tile, with the list as the current mode wants it.
+    fn reset_tiles(&mut self) {
+        self.set_pane(Pane::Subject);
+        self.list_open = self.list_pinned();
+    }
+
+    fn set_pane(&mut self, pane: Pane) {
+        self.pane = pane;
+        self.action_query.clear();
+        self.action_selected = 0;
+        self.just_emptied = false;
+    }
+
+    /// Inside a mode you pick by looking, so its list always shows.
+    fn list_pinned(&self) -> bool {
+        self.mode.is_some()
+    }
+
+    /// The selected row's actions that match what was typed into the action tile, best first.
+    fn actions(&self) -> Vec<&Action> {
+        let Some(row) = self.rows.get(self.selected) else {
+            return Vec::new();
+        };
+        let query = self.action_query.trim();
+        if query.is_empty() {
+            return row.actions.iter().collect();
+        }
+        let mut matcher = Matcher::new(query);
+        let mut matched: Vec<(u32, &Action)> = row
+            .actions
+            .iter()
+            .filter_map(|action| Some((matcher.score(action.label)?.score, action)))
+            .collect();
+        matched.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        matched.into_iter().map(|(_, action)| action).collect()
     }
 
     fn keep_selection_visible(&mut self) {
@@ -920,10 +1044,11 @@ impl Flint {
     /// compositor resize; the panel inside it shrinks to its content.
     fn surface_size(&self) -> (u32, u32) {
         let rows = self.config.max_results.max(1) as f32;
-        let panel = INPUT_HEIGHT + 2.0 * LIST_PADDING + rows * ROW_HEIGHT + FOOTER_HEIGHT + 4.0;
+        let card = TILE_HEIGHT + 2.0 * CARD_PADDING + HINTS_HEIGHT + 2.0;
+        let list = 2.0 * LIST_PADDING + rows * ROW_HEIGHT + 2.0;
         (
             (self.config.width + 2.0 * SHADOW_MARGIN) as u32,
-            (panel + 2.0 * SHADOW_MARGIN) as u32,
+            (card + LIST_GAP + list + 2.0 * SHADOW_MARGIN) as u32,
         )
     }
 
@@ -936,65 +1061,238 @@ impl Flint {
         let fade = self.fade();
         let p = self.palette.faded(fade);
         let layout = self.layout();
-        let placeholder = if self.mode.is_some() {
-            self.mode
-                .and_then(|index| self.providers.get(index))
-                .and_then(|provider| provider.mode())
-                .and_then(|mode| mode.placeholder)
-                .unwrap_or(std::borrow::Cow::Borrowed("Filter"))
-        } else {
-            std::borrow::Cow::Borrowed("Search")
-        };
+        let selected = self.rows.get(self.selected);
+        let actions = self.actions();
+        let action = actions.get(self.action_selected).copied();
 
-        let mut input = row![
-            svg(self.search_icon.clone())
-                .width(20)
-                .height(20)
+        let subject: Element<'_, Message> = match selected {
+            Some(row) => column![
+                self.tile_icon(row, p, fade),
+                container(
+                    rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
+                        .on_link_click(|never: std::convert::Infallible| match never {})
+                        .size(14)
+                        .wrapping(Wrapping::None),
+                )
+                .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
+                .clip(true),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center)
+            .into(),
+            None if self.query.trim().is_empty() => svg(self.search_icon.clone())
+                .width(TILE_ICON * 0.6)
+                .height(TILE_ICON * 0.6)
                 .opacity(fade)
                 .style(move |_, _| svg::Style {
-                    // Blended by hand: the svg color filter ignores alpha.
-                    color: Some(mix(p.panel, p.text, 0.5))
-                }),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .height(INPUT_HEIGHT)
-        .padding(Padding::from([0, 16]));
-        if let Some(label) = self
-            .mode
-            .and_then(|index| self.providers.get(index))
-            .and_then(|provider| provider.mode())
-            .map(|mode| mode.label)
-        {
-            input = input.push(
-                container(text(label).size(13).color(p.accent))
-                    .padding(Padding::from([2, 8]))
-                    .style(move |_| container::Style {
-                        border: border::rounded(6).color(p.accent).width(1),
-                        ..Default::default()
-                    }),
+                    color: Some(mix(p.panel, p.text, 0.35)),
+                })
+                .into(),
+            None => text("No results").size(14).color(p.dim(0.45)).into(),
+        };
+        let verb: Element<'_, Message> = match (selected, action) {
+            (Some(_), Some(action)) => text(action.label)
+                .size(16)
+                .font(INTER_SEMIBOLD)
+                .wrapping(Wrapping::None)
+                .into(),
+            (Some(_), None) => text("No actions").size(14).color(p.dim(0.45)).into(),
+            (None, _) => Space::new().into(),
+        };
+        let mut tiles = column![
+            row![
+                self.tile(Pane::Subject, subject, p),
+                self.tile(Pane::Action, verb, p),
+            ]
+            .spacing(TILE_GAP)
+        ];
+        if self.config.key_hints {
+            let mut hints = row![].spacing(16).align_y(Alignment::Center);
+            if self.pane == Pane::Subject {
+                for (shortcut, label) in selected
+                    .into_iter()
+                    .flat_map(|row| &row.actions)
+                    .filter_map(|action| Some((action.shortcut?, action.label)))
+                {
+                    hints = hints.push(self.hint(shortcut.label(), label, p));
+                }
+                hints = hints.push(self.hint("Tab", "Actions", p));
+            }
+            if !self.list_open {
+                hints = hints.push(self.hint("↓", "List", p));
+            }
+            if let Some(action) = action {
+                hints = hints.push(self.hint("↵", action.label, p));
+            }
+            tiles = tiles.push(
+                container(hints)
+                    .height(HINTS_HEIGHT)
+                    .align_y(Alignment::End)
+                    .center_x(Length::Fill),
             );
         }
-        input = input.push(
-            text_input(&placeholder, &self.query)
+        let mut content = column![
+            container(tiles)
+                .padding(CARD_PADDING)
+                .width(Length::Shrink)
+                .style(move |_| panel_style(p)),
+        ]
+        .spacing(LIST_GAP)
+        .align_x(Alignment::Center);
+
+        if self.list_open {
+            let list: Element<'_, Message> = if self.pane == Pane::Action {
+                self.action_list(&actions, p)
+            } else {
+                self.results_view(layout, p, fade)
+            };
+            content = content.push(
+                container(list)
+                    .padding(LIST_PADDING)
+                    .width(self.config.width)
+                    .clip(true)
+                    .style(move |_| panel_style(p)),
+            );
+        }
+
+        container(content)
+            .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
+            .center_x(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// One tile. The focused one carries the text field, so typing fills it.
+    fn tile<'a>(
+        &'a self,
+        pane: Pane,
+        body: Element<'a, Message>,
+        p: Palette,
+    ) -> Element<'a, Message> {
+        let focused = self.pane == pane;
+        let typed = match pane {
+            Pane::Subject => &self.query,
+            Pane::Action => &self.action_query,
+        };
+        let line: Element<'_, Message> = if focused {
+            let placeholder = match pane {
+                Pane::Subject => self
+                    .mode
+                    .and_then(|index| self.providers.get(index))
+                    .and_then(|provider| provider.mode())
+                    .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
+                        mode.placeholder.unwrap_or(mode.label)
+                    }),
+                Pane::Action => std::borrow::Cow::Borrowed(""),
+            };
+            text_input(&placeholder, typed)
                 .id(INPUT_ID)
                 .on_input(Message::Query)
-                .size(20)
+                .size(13)
                 .padding(0)
+                .align_x(Alignment::Center)
                 .style(move |_, _| text_input::Style {
                     background: Background::Color(Color::TRANSPARENT),
                     border: Border::default(),
                     icon: p.text,
                     placeholder: p.dim(0.35),
-                    value: p.text,
+                    value: p.dim(0.7),
                     selection: Color {
                         a: 0.35,
                         ..p.accent
                     },
-                }),
-        );
+                })
+                .into()
+        } else {
+            text(typed.as_str())
+                .size(13)
+                .color(p.dim(0.45))
+                .wrapping(Wrapping::None)
+                .into()
+        };
+        mouse_area(
+            container(
+                column![
+                    container(body)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                    container(line).center_x(Length::Fill).height(18).clip(true),
+                ]
+                .spacing(6),
+            )
+            .width(TILE_WIDTH)
+            .height(TILE_HEIGHT)
+            .padding(CARD_PADDING)
+            .style(move |_| container::Style {
+                background: focused.then_some(Background::Color(p.selected)),
+                border: border::rounded(10)
+                    .color(if focused { p.accent } else { p.border })
+                    .width(1),
+                ..Default::default()
+            }),
+        )
+        .on_press(Message::Pane(pane))
+        .into()
+    }
 
-        let list: Element<'_, Message> = if self.rows.is_empty() {
+    fn tile_icon<'a>(&'a self, row: &'a Row, p: Palette, fade: f32) -> Element<'a, Message> {
+        match &row.icon {
+            Icon::Image(handle) => image(handle.clone())
+                .width(TILE_ICON)
+                .height(TILE_ICON)
+                .opacity(fade)
+                .into(),
+            Icon::Symbol(handle) => svg(handle.clone())
+                .width(TILE_ICON)
+                .height(TILE_ICON)
+                .opacity(fade)
+                .style(move |_, _| svg::Style {
+                    color: Some(mix(p.panel, p.text, 0.6)),
+                })
+                .into(),
+            Icon::None => Space::new().width(TILE_ICON).height(TILE_ICON).into(),
+        }
+    }
+
+    fn action_list<'a>(&'a self, actions: &[&'a Action], p: Palette) -> Element<'a, Message> {
+        if actions.is_empty() {
+            return container(text("No actions").size(14).color(p.dim(0.45)))
+                .padding(Padding::from([12, 12]))
+                .into();
+        }
+        column(
+            actions
+                .iter()
+                .take(self.config.max_results.max(1))
+                .enumerate()
+                .map(|(i, action)| {
+                    let selected = i == self.action_selected;
+                    let mut content = row![text(action.label).size(14).width(Length::Fill),]
+                        .align_y(Alignment::Center);
+                    if let Some(shortcut) = action.shortcut {
+                        content = content.push(text(shortcut.label()).size(12).color(p.dim(0.4)));
+                    }
+                    mouse_area(
+                        container(content)
+                            .height(ROW_HEIGHT)
+                            .width(Length::Fill)
+                            .padding(Padding::from([0, 10]))
+                            .align_y(Alignment::Center)
+                            .style(move |_| container::Style {
+                                background: selected.then_some(Background::Color(p.selected)),
+                                border: border::rounded(7),
+                                ..Default::default()
+                            }),
+                    )
+                    .on_press(Message::SelectAction(i))
+                    .into()
+                }),
+        )
+        .into()
+    }
+
+    fn results_view(&self, layout: Layout, p: Palette, fade: f32) -> Element<'_, Message> {
+        let results: Element<'_, Message> = if self.rows.is_empty() {
             let label = if self.query.trim().is_empty() && self.mode.is_none() {
                 "No applications found"
             } else {
@@ -1038,83 +1336,7 @@ impl Flint {
             .into()
         };
 
-        let action = self.rows.get(self.selected).map_or_else(
-            || {
-                if self.dmenu.is_pending() {
-                    "Select"
-                } else {
-                    "Open"
-                }
-            },
-            |row| row.actions.first().map_or("Open", |action| action.label),
-        );
-        let mut footer_hints = if layout == Layout::Grid {
-            let selected = self.rows.get(self.selected);
-            let mut hints = row![
-                text(selected.map_or("", |row| row.title.as_str()))
-                    .size(13)
-                    .color(p.dim(0.55)),
-            ];
-            if let Some(detail) = selected
-                .map(|row| row.detail.as_str())
-                .filter(|detail| !detail.is_empty())
-            {
-                hints = hints.push(
-                    container(text(detail).size(12).color(p.dim(0.4)))
-                        .max_width(self.config.width * 0.4)
-                        .clip(true),
-                );
-            }
-            hints.push(Space::new().width(Length::Fill))
-        } else {
-            row![Space::new().width(Length::Fill)]
-        };
-        for (shortcut, label) in self
-            .rows
-            .get(self.selected)
-            .into_iter()
-            .flat_map(|row| &row.actions)
-            .filter_map(|action| Some((action.shortcut?, action.label)))
-        {
-            footer_hints = footer_hints.push(self.hint(shortcut.label(), label, p));
-        }
-        let footer = container(
-            footer_hints
-                .push(self.hint("↵", action, p))
-                .push(self.hint("Esc", "Close", p))
-                .spacing(16)
-                .align_y(Alignment::Center),
-        )
-        .height(FOOTER_HEIGHT)
-        .padding(Padding::from([0, 14]))
-        .align_y(Alignment::Center);
-
-        let panel = container(column![
-            input,
-            divider(p.divider),
-            container(list).padding(LIST_PADDING).width(Length::Fill),
-            divider(p.divider),
-            footer,
-        ])
-        .width(self.config.width)
-        .clip(true)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.panel)),
-            border: border::rounded(12).color(p.border).width(1),
-            shadow: Shadow {
-                color: p.shadow,
-                offset: Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            text_color: Some(p.text),
-            ..Default::default()
-        });
-
-        container(panel)
-            .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        results
     }
 
     fn grid_view<'a>(
@@ -1407,13 +1629,18 @@ where
     })
 }
 
-fn divider<'a>(color: Color) -> Element<'a, Message> {
-    container(Space::new().width(Length::Fill).height(1))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color)),
-            ..Default::default()
-        })
-        .into()
+fn panel_style(p: Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(p.panel)),
+        border: border::rounded(14).color(p.border).width(1),
+        shadow: Shadow {
+            color: p.shadow,
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
 }
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
@@ -1494,16 +1721,14 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
         keyboard::Key::Named(Named::Delete) if !repeat => {
             Some(Message::Activate(Some(Shortcut::Delete)))
         }
-        keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
+        keyboard::Key::Named(Named::Escape) => Some(Message::Back),
         keyboard::Key::Named(Named::Backspace) => Some(Message::LeaveMode),
         keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(Movement::Down)),
         keyboard::Key::Named(Named::ArrowUp) => Some(Message::Move(Movement::Up)),
         keyboard::Key::Named(Named::ArrowLeft) => Some(Message::Move(Movement::Left)),
         keyboard::Key::Named(Named::ArrowRight) => Some(Message::Move(Movement::Right)),
-        keyboard::Key::Named(Named::Tab) if modifiers.shift() => {
-            Some(Message::Move(Movement::TabPrevious))
-        }
-        keyboard::Key::Named(Named::Tab) => Some(Message::Move(Movement::TabNext)),
+        keyboard::Key::Named(Named::Tab) if modifiers.shift() => Some(Message::Pane(Pane::Subject)),
+        keyboard::Key::Named(Named::Tab) => Some(Message::Pane(Pane::Action)),
         keyboard::Key::Character("n" | "j") if modifiers.control() => {
             Some(Message::Move(Movement::Down))
         }

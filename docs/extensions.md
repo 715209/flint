@@ -147,10 +147,10 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
 Only `key` and `title` are required.
 
 - `kind`: right-hand label; defaults to the extension's `title`.
-- `action`: footer label for Enter; defaults to `"Open"`.
+- `action`: label for Enter; defaults to `"Open"`.
 - `icon`: a freedesktop icon name or an absolute path to a PNG, JPEG, or SVG.
 - `preview`: an absolute path to an animated GIF or WebP used as a selected grid-cell preview.
-- `alt_action`: a footer label for Shift+Enter. The extension handles this activation through
+- `alt_action`: a label for Shift+Enter. The extension handles this activation through
   `activate_alt`; its default effect is to stay.
 - `actions`: everything the item can do. The first runs on Enter. `shortcut` is optional and
   is `"shift+enter"` or `"delete"`. When present, `actions` replaces `action` and
@@ -161,7 +161,7 @@ Only `key` and `title` are required.
   around 100 to 200. Inside a mode, rows keep the order they were sent in.
 - `confirm`: the first Enter only asks for a second one.
 
-Grid modes use square, cropped cells and keep the selected item title in the footer. The
+Grid modes use square, cropped cells; the selected item's title shows in its tile. The
 launcher decodes selected GIF/WebP previews off the UI thread; other items continue to show
 their `icon` thumbnails.
 

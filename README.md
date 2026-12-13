@@ -61,6 +61,18 @@ binds {
 `flint quit` control it over a Unix socket at `$XDG_RUNTIME_DIR/flint.sock`. A mode name opens
 the launcher directly in that provider's mode.
 
+The launcher shows two tiles: what you picked and what Enter does with it. Typing fills the
+focused tile.
+
+| Key | Does |
+| --- | --- |
+| Enter | Runs the action on the selection |
+| Tab / Shift+Tab | Moves to the action tile to pick another action / back |
+| Down | Shows the list under the tiles, then moves through it |
+| Escape | Closes the list, then leaves the action tile, then hides the launcher |
+
+Modes such as clipboard history and GIFs open with their list showing.
+
 ### Pick from stdin (dmenu)
 
 Replace `dmenu` or `fuzzel --dmenu` in a script with `flint dmenu [-p TEXT]`.

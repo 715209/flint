@@ -19,6 +19,13 @@ max_results = 8
 # Fade the launcher in and slide the selection between rows.
 animations = true
 
+# How solid the panels are, from 0 (see-through) to 1 (opaque). Blurring what is behind them is
+# up to the compositor.
+opacity = 0.85
+
+# Show the available keys under the tiles.
+key_hints = false
+
 # Terminal used to run `Terminal=true` desktop entries. Unset by default.
 # terminal = "alacritty -e"
 
