@@ -61,6 +61,22 @@ binds {
 `flint quit` control it over a Unix socket at `$XDG_RUNTIME_DIR/flint.sock`. A mode name opens
 the launcher directly in that provider's mode.
 
+### Pick from stdin (dmenu)
+
+Replace `dmenu` or `fuzzel --dmenu` in a script with `flint dmenu [-p TEXT]`.
+It reads one choice per line, waits for Enter, then prints the selected line
+and exits with status 0. If no rows match, Enter prints what you typed instead.
+Escape or closing the launcher exits with status 1 and prints nothing. Opening
+a new dmenu request cancels the previous one. `--prompt` is an alias for `-p`;
+`-i`, `-l N`, and `--dmenu` are accepted for compatibility but ignored.
+
+For example, run this script from a niri binding to pick an output:
+
+```sh
+#!/bin/sh
+niri msg --json outputs | jq -r 'keys[]' | flint dmenu -p 'Pick an output'
+```
+
 ### Screenshots
 
 Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
