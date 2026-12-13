@@ -41,6 +41,7 @@ pub struct Snapshot {
 
 #[derive(Default)]
 struct State {
+    generation: u64,
     latest_id: u64,
     latest_mode: bool,
     changed_generation: u64,
@@ -66,6 +67,7 @@ pub struct Host {
 }
 
 struct RunningProcess {
+    child: Child,
     pid: u32,
     alive: Arc<AtomicBool>,
     sender: mpsc::Sender<Value>,
@@ -75,6 +77,7 @@ struct SpawnContext {
     name: &'static str,
     settings: Value,
     bundled_dir: Option<PathBuf>,
+    generation: u64,
     state: SharedState,
     notify: Notify,
     icons: IconCache,
@@ -82,10 +85,8 @@ struct SpawnContext {
 
 impl Drop for RunningProcess {
     fn drop(&mut self) {
-        if !self.alive.load(Ordering::Acquire) {
-            return;
-        }
         let process_group = -(self.pid as i32);
+        let child_running = !matches!(self.child.try_wait(), Ok(Some(_)));
         unsafe {
             libc::kill(process_group, libc::SIGTERM);
         }
@@ -95,7 +96,7 @@ impl Drop for RunningProcess {
             .name("flint-extension-stop".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(500));
-                if alive.load(Ordering::Acquire) {
+                if child_running || alive.load(Ordering::Acquire) {
                     unsafe {
                         libc::kill(-pid, libc::SIGKILL);
                     }
@@ -224,14 +225,23 @@ impl Host {
     }
 
     fn ensure_running(&mut self) {
-        if self
+        let running = self
             .running
-            .as_ref()
-            .is_some_and(|process| process.alive.load(Ordering::Acquire))
-        {
+            .as_mut()
+            .is_some_and(|process| match process.child.try_wait() {
+                Ok(None) => process.alive.load(Ordering::Acquire),
+                Ok(Some(_)) => false,
+                Err(error) => {
+                    eprintln!("flint: cannot check extension {}: {error}", self.name);
+                    false
+                }
+            });
+        if running {
             return;
         }
-        self.running.take();
+        if self.running.take().is_some() {
+            self.next_generation();
+        }
         if self
             .last_spawn
             .is_some_and(|last| last.elapsed() < RESTART_INTERVAL)
@@ -239,6 +249,7 @@ impl Host {
             return;
         }
         self.last_spawn = Some(Instant::now());
+        let generation = self.next_generation();
         match spawn(
             &self.command,
             &self.directory,
@@ -246,6 +257,7 @@ impl Host {
                 name: self.name,
                 settings: self.settings.clone(),
                 bundled_dir: self.bundled_dir.clone(),
+                generation,
                 state: self.state.clone(),
                 notify: self.notify.clone(),
                 icons: self.icons.clone(),
@@ -254,6 +266,12 @@ impl Host {
             Ok(process) => self.running = Some(process),
             Err(error) => eprintln!("flint: cannot start extension {}: {error}", self.name),
         }
+    }
+
+    fn next_generation(&self) -> u64 {
+        let mut state = self.state.0.lock().expect("extension state lock poisoned");
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
     }
 }
 
@@ -266,6 +284,7 @@ fn spawn(
         name,
         settings,
         bundled_dir,
+        generation,
         state,
         notify,
         icons,
@@ -303,8 +322,13 @@ fn spawn(
     let reader_alive = alive.clone();
     std::thread::Builder::new()
         .name(format!("flint-ext-read-{name}"))
-        .spawn(move || reader_loop(stdout, child, name, state, notify, icons, reader_alive))?;
-    Ok(RunningProcess { pid, alive, sender })
+        .spawn(move || reader_loop(stdout, name, generation, state, notify, icons, reader_alive))?;
+    Ok(RunningProcess {
+        child,
+        pid,
+        alive,
+        sender,
+    })
 }
 
 fn writer_loop(mut stdin: impl Write, receiver: mpsc::Receiver<Value>, name: &'static str) {
@@ -322,8 +346,8 @@ fn writer_loop(mut stdin: impl Write, receiver: mpsc::Receiver<Value>, name: &'s
 
 fn reader_loop(
     stdout: impl std::io::Read,
-    mut child: Child,
     name: &'static str,
+    generation: u64,
     state: SharedState,
     notify: Notify,
     icons: IconCache,
@@ -335,15 +359,12 @@ fn reader_loop(
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
-            Ok(_) => handle_line(&line, name, &state, &notify, &icons),
+            Ok(_) => handle_line(&line, name, generation, &state, &notify, &icons),
             Err(error) => {
                 eprintln!("flint: cannot read from extension {name}: {error}");
                 break;
             }
         }
-    }
-    if let Err(error) = child.wait() {
-        eprintln!("flint: cannot wait for extension {name}: {error}");
     }
     alive.store(false, Ordering::Release);
 }
@@ -351,10 +372,20 @@ fn reader_loop(
 fn handle_line(
     line: &str,
     name: &'static str,
+    generation: u64,
     state: &SharedState,
     notify: &Notify,
     icons: &IconCache,
 ) {
+    if state
+        .0
+        .lock()
+        .expect("extension state lock poisoned")
+        .generation
+        != generation
+    {
+        return;
+    }
     let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(error) => {
@@ -378,19 +409,15 @@ fn handle_line(
                     return;
                 }
             };
-            if state
-                .0
-                .lock()
-                .expect("extension state lock poisoned")
-                .latest_id
-                != results.id
-            {
+            let current = state.0.lock().expect("extension state lock poisoned");
+            if current.generation != generation || current.latest_id != results.id {
                 return;
             }
+            drop(current);
             for item in &results.items {
                 icons.resolve(item.icon.as_deref());
             }
-            if accept_results(state, results.id, results.items) {
+            if accept_results(state, generation, results.id, results.items) {
                 notify.changed();
             }
         }
@@ -405,16 +432,20 @@ fn handle_line(
                 }
             };
             let mut current = state.0.lock().expect("extension state lock poisoned");
+            if current.generation != generation {
+                return;
+            }
             current.done_effect = done.effect.unwrap_or_else(|| "hide".into());
             current.done_count += 1;
             state.1.notify_all();
         }
         "changed" => {
-            state
-                .0
-                .lock()
-                .expect("extension state lock poisoned")
-                .changed_generation += 1;
+            let mut current = state.0.lock().expect("extension state lock poisoned");
+            if current.generation != generation {
+                return;
+            }
+            current.changed_generation += 1;
+            drop(current);
             notify.changed();
         }
         "copy" => {
@@ -431,9 +462,9 @@ fn handle_line(
     }
 }
 
-fn accept_results(state: &SharedState, id: u64, items: Vec<ProcessItem>) -> bool {
+fn accept_results(state: &SharedState, generation: u64, id: u64, items: Vec<ProcessItem>) -> bool {
     let mut current = state.0.lock().expect("extension state lock poisoned");
-    if current.latest_id != id {
+    if current.generation != generation || current.latest_id != id {
         return false;
     }
     current.snapshot = Some(Snapshot {
@@ -474,13 +505,20 @@ mod tests {
         let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
         {
             let mut current = state.0.lock().unwrap();
+            current.generation = 2;
             current.latest_id = 2;
             current.latest_mode = true;
         }
 
-        assert!(!accept_results(&state, 1, vec![item("stale")]));
+        assert!(!accept_results(
+            &state,
+            1,
+            2,
+            vec![item("stale generation")]
+        ));
+        assert!(!accept_results(&state, 2, 1, vec![item("stale id")]));
         assert!(state.0.lock().unwrap().snapshot.is_none());
-        assert!(accept_results(&state, 2, vec![item("current")]));
+        assert!(accept_results(&state, 2, 2, vec![item("current")]));
         let snapshot = state.0.lock().unwrap().snapshot.clone().unwrap();
         assert_eq!(snapshot.items[0].key, "current");
         assert!(snapshot.mode);
@@ -490,8 +528,51 @@ mod tests {
             current.latest_id = 3;
             current.latest_mode = false;
         }
-        assert!(accept_results(&state, 3, vec![item("main")]));
+        assert!(accept_results(&state, 2, 3, vec![item("main")]));
         assert!(!state.0.lock().unwrap().snapshot.as_ref().unwrap().mode);
+    }
+
+    #[test]
+    fn respawns_after_child_exit_while_grandchild_holds_stdout() {
+        let config = crate::config::Config::default();
+        let notify = Notify::new();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let manifest = Manifest {
+            name: "sleeping-grandchild",
+            title: "Sleeping grandchild",
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            exec: Some(vec!["sh".into(), "-c".into(), "sleep 30 & exit 0".into()]),
+            search: false,
+            mode: false,
+            commands: Vec::new(),
+            settings: serde_json::json!({}),
+        };
+        let mut host = Host::new(&manifest, notify, icons, None).unwrap();
+        let first_pid = host.running.as_ref().unwrap().pid;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if host
+                .running
+                .as_mut()
+                .unwrap()
+                .child
+                .try_wait()
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "extension child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.running.as_ref().unwrap().alive.load(Ordering::Acquire));
+
+        host.ensure_running();
+        assert!(host.running.is_none());
+
+        host.last_spawn = Some(Instant::now() - RESTART_INTERVAL);
+        host.ensure_running();
+        assert_ne!(host.running.as_ref().unwrap().pid, first_pid);
     }
 
     #[test]
