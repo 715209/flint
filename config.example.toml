@@ -16,6 +16,9 @@ width = 640.0
 # Maximum number of results shown.
 max_results = 8
 
+# Fade the launcher in and slide the selection between rows.
+animations = true
+
 # Terminal used to run `Terminal=true` desktop entries. Unset by default.
 # terminal = "alacritty -e"
 

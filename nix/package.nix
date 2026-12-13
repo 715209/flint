@@ -2,16 +2,22 @@
   lib,
   rustPlatform,
   patchelf,
+  pkg-config,
   wayland,
   libxkbcommon,
+  vulkan-loader,
+  libGL,
 }:
 
 let
   cargoToml = lib.importTOML ../Cargo.toml;
   # Loaded with dlopen at runtime, so they have to be on the binary's rpath.
+  # vulkan-loader and libGL are for the wgpu renderer (Vulkan, then GLES).
   runtimeLibs = [
     wayland
     libxkbcommon
+    vulkan-loader
+    libGL
   ];
 in
 rustPlatform.buildRustPackage {
@@ -30,8 +36,14 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ patchelf ];
-  buildInputs = runtimeLibs;
+  nativeBuildInputs = [
+    patchelf
+    pkg-config
+  ];
+  buildInputs = [
+    wayland
+    libxkbcommon
+  ];
 
   postFixup = ''
     patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/flint

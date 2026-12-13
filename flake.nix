@@ -30,13 +30,11 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.flint ];
           packages = with pkgs; [
-            cargo
-            rustc
             rust-analyzer
             clippy
             rustfmt
-            pkg-config
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           LD_LIBRARY_PATH = lib.makeLibraryPath (

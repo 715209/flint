@@ -30,6 +30,7 @@ in
           accent = "#7fc8ff";
           width = 640;
           max_results = 8;
+          animations = true;
           terminal = "alacritty -e";
         }
       '';
