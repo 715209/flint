@@ -50,3 +50,11 @@ key_hints = false
 enabled = true
 # Maximum number of entries to keep on disk.
 max_entries = 100
+
+[files]
+# Index files and folders for the Files mode and the main search.
+enabled = true
+# Folders to index. Hidden and git-ignored entries are skipped.
+roots = ["~"]
+# File and folder names to skip as well.
+exclude = ["node_modules", "target", "result"]

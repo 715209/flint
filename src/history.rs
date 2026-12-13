@@ -35,6 +35,11 @@ impl History {
         Self::load_from(Self::path())
     }
 
+    /// A separate history kept in `name` next to the launch history.
+    pub fn load_named(name: &str) -> Self {
+        Self::load_from(Self::path().map(|path| path.with_file_name(name)))
+    }
+
     fn load_from(path: Option<PathBuf>) -> Self {
         let entries = path
             .as_deref()

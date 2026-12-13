@@ -15,6 +15,7 @@ use crate::screenshot::Kind;
 pub(crate) mod calc;
 pub(crate) mod clipboard_history;
 pub(crate) mod dmenu;
+pub(crate) mod files;
 pub(crate) mod screenshot;
 
 const MAX_MODE_ROWS: usize = 50;
@@ -160,6 +161,8 @@ pub enum Effect {
     Hide,
     Stay,
     Enter(&'static str),
+    /// Replaces what is typed and keeps the launcher open.
+    Query(String),
     Screenshot(Kind),
 }
 
@@ -209,6 +212,7 @@ pub fn all(notify: Notify, dmenu: dmenu::Dmenu) -> Vec<Box<dyn Provider>> {
         Box::new(screenshot::Screenshots),
         Box::new(dmenu),
         Box::new(clipboard_history::ClipboardHistory::new(notify.clone())),
+        Box::new(files::Files::new(notify.clone())),
     ];
     providers.extend(crate::extensions::load(notify, &Config::load()));
     providers

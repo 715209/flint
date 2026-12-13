@@ -38,6 +38,8 @@ pub struct Config {
     pub extensions: ExtensionsConfig,
     /// Clipboard history settings.
     pub clipboard: ClipboardConfig,
+    /// File search settings.
+    pub files: FilesConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -53,6 +55,26 @@ pub struct ExtensionsConfig {
 pub struct ClipboardConfig {
     pub enabled: bool,
     pub max_entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilesConfig {
+    pub enabled: bool,
+    /// Folders to index; `~` is the home folder.
+    pub roots: Vec<String>,
+    /// File and folder names to skip, besides hidden and git-ignored ones.
+    pub exclude: Vec<String>,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            roots: vec!["~".into()],
+            exclude: ["node_modules", "target", "result"].map(Into::into).into(),
+        }
+    }
 }
 
 impl Default for ClipboardConfig {
@@ -80,6 +102,7 @@ impl Default for Config {
             screenshot_dir: None,
             extensions: ExtensionsConfig::default(),
             clipboard: ClipboardConfig::default(),
+            files: FilesConfig::default(),
         }
     }
 }
