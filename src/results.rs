@@ -66,7 +66,7 @@ pub fn rank(
         for (i, app) in index.apps.iter().enumerate() {
             scored.push((
                 history.frecency(&app.id),
-                app_row(i, index, Vec::new(), usage),
+                app_row(i, index, Vec::new(), usage, cx.config.files.enabled),
             ));
         }
         scored.sort_by(|a, b| {
@@ -97,7 +97,10 @@ pub fn rank(
                 (None, None) => continue,
             };
             let boost = 1.0 + history.frecency(&app.id).min(10.0) * 0.05;
-            scored.push((score * boost, app_row(i, index, highlight, usage)));
+            scored.push((
+                score * boost,
+                app_row(i, index, highlight, usage, cx.config.files.enabled),
+            ));
         }
         for window in windows {
             let app_name = index.by_app_id(&window.app_id).map(|a| a.name.as_str());
@@ -221,12 +224,13 @@ pub(crate) fn words_start_with(text: &str, query: &str) -> bool {
     })
 }
 
-fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>, usage: &Usage) -> Row {
+fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>, usage: &Usage, files: bool) -> Row {
     let app = &index.apps[i];
     let id = format!("app/{}", app.id);
     let mut actions = vec![Action::new("open", "Open")];
     actions.extend(app.actions.iter().map(|a| Action::new(a.id, a.name)));
-    if app.opens_files() {
+    // Its targets come from the file index.
+    if files && app.opens_files() {
         actions.push(Action::new(OPEN_FILE, "Open File…").target("File"));
     }
     Row {
@@ -350,7 +354,7 @@ mod tests {
             ..AppIndex::default()
         };
         let labels = |usage: &Usage, app: usize| -> Vec<&str> {
-            let row = app_row(app, &index, Vec::new(), usage);
+            let row = app_row(app, &index, Vec::new(), usage, true);
             row.actions.iter().map(|action| action.label).collect()
         };
         let mut usage = Usage::default();
@@ -364,8 +368,10 @@ mod tests {
             labels(&usage, 0),
             ["New Private Window", "Open", "Open File…"]
         );
-        let row = app_row(0, &index, Vec::new(), &usage);
+        let row = app_row(0, &index, Vec::new(), &usage, true);
         assert_eq!(row.actions[2].target, Some("File"));
+        let row = app_row(0, &index, Vec::new(), &usage, false);
+        assert_eq!(row.actions.len(), 2);
     }
 
     #[test]
