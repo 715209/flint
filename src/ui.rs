@@ -248,9 +248,13 @@ impl Flint {
                 Task::none()
             }
             Message::Query(query) => {
+                if query == self.query {
+                    self.just_emptied = false;
+                    return Task::none();
+                }
                 self.just_emptied = !self.query.is_empty() && query.is_empty();
+                self.selected = selection_after_query(&self.query, &query, self.selected);
                 self.query = query;
-                self.selected = 0;
                 self.scroll = 0;
                 self.slide = None;
                 self.refresh();
@@ -1025,6 +1029,10 @@ fn ipc_commands() -> impl iced::futures::Stream<Item = ipc::Event> {
     rx
 }
 
+fn selection_after_query(current: &str, next: &str, selected: usize) -> usize {
+    if current == next { selected } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1070,5 +1078,11 @@ mod tests {
     fn delete_removes_once_per_key_press() {
         assert!(matches!(on_key(delete_event(false)), Some(Message::Remove)));
         assert!(on_key(delete_event(true)).is_none());
+    }
+
+    #[test]
+    fn unchanged_query_keeps_selection_but_changed_query_resets_it() {
+        assert_eq!(selection_after_query("clipboard", "clipboard", 2), 2);
+        assert_eq!(selection_after_query("clipboard", "clip", 2), 0);
     }
 }
