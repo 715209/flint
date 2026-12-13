@@ -32,6 +32,11 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(player_label("spotify"), "Spotify")
         self.assertEqual(player_label("firefox.instance123"), "Firefox")
 
+    def test_shuffle_values(self):
+        for value, expected in (("On", True), ("Off", False), ("", None), ("unknown", None)):
+            with self.subTest(value=value):
+                self.assertIs(parse_metadata(output("", "", "", "Paused", value, "")).shuffle, expected)
+
 
 class MediaTests(unittest.TestCase):
     def setUp(self):
@@ -95,6 +100,13 @@ class MediaTests(unittest.TestCase):
         self.assertEqual([item["title"] for item in self.media.on_query("", True)], ["No media playing"])
         self.assertEqual(self.media.on_activate("mode:noop"), "stay")
         self.assertTrue(self.media._requests.empty())
+
+    def test_mode_omits_shuffle_when_player_does_not_report_it(self):
+        self.refresh(shuffle="", players="firefox.instance123\nspotify\n")
+        self.assertEqual(
+            [item["title"] for item in self.media.on_query("", True)],
+            ["Song", "Pause", "Next track", "Previous track", "Switch to Spotify"],
+        )
 
     def test_refresh_falls_back_to_status_for_player_without_metadata(self):
         self.run.side_effect = [

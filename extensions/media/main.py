@@ -27,7 +27,7 @@ class Playback:
     artist: str
     album: str
     status: str
-    shuffle: bool
+    shuffle: bool | None
     volume: float | None
 
 
@@ -53,7 +53,8 @@ def parse_metadata(output):
         volume = float(volume)
     except ValueError:
         volume = None
-    return Playback(title, artist, album, status, shuffle.casefold() in {"true", "on"}, volume)
+    shuffle = {"true": True, "on": True, "false": False, "off": False}.get(shuffle.casefold())
+    return Playback(title, artist, album, status, shuffle, volume)
 
 
 def playerctl(*args):
@@ -165,19 +166,20 @@ class Media(Extension):
             ]
 
         detail = " · ".join(filter(None, (playback.artist, playback.album, playback.status)))
-        shuffle = "On" if playback.shuffle else "Off"
         rows = [
             row("mode", "play-pause", player, playback.title or label, detail, kind=label, action=verb),
             control("mode", toggle, player),
             control("mode", "next", player),
             control("mode", "previous", player),
-            control("mode", "shuffle", player, f"Shuffle: {shuffle}"),
-            *(
-                row("mode", "switch", other, f"Switch to {player_label(other)}", action="Switch")
-                for other in state.players
-                if other != player
-            ),
         ]
+        if playback.shuffle is not None:
+            shuffle = "On" if playback.shuffle else "Off"
+            rows.append(control("mode", "shuffle", player, f"Shuffle: {shuffle}"))
+        rows.extend(
+            row("mode", "switch", other, f"Switch to {player_label(other)}", action="Switch")
+            for other in state.players
+            if other != player
+        )
         if query:
             query = query.casefold()
             rows = [
