@@ -467,6 +467,7 @@ impl Flint {
                 let typed = self.aim.as_ref().is_some_and(|aim| !aim.query.is_empty());
                 if !std::mem::take(&mut self.just_emptied) && !typed {
                     self.leave_target();
+                    return operation::focus(INPUT_ID);
                 }
                 Task::none()
             }
