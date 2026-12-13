@@ -5,7 +5,7 @@ use iced::widget::svg;
 use super::{Context, Effect, Icon, Item, Provider};
 
 const EVAL_TIMEOUT: Duration = Duration::from_millis(20);
-const OPERATORS: [char; 11] = ['+', '-', '*', '/', '^', '%', '(', ')', '!', '×', '÷'];
+const OPERATORS: [char; 12] = ['+', '-', '−', '*', '/', '^', '%', '(', ')', '!', '×', '÷'];
 
 #[derive(Default)]
 pub struct Calculator {
@@ -77,9 +77,11 @@ fn is_plausible_math(query: &str) -> bool {
         return false;
     }
     let has_operator = query.chars().any(|c| OPERATORS.contains(&c));
-    let has_conversion = query
-        .split_whitespace()
-        .any(|word| word.eq_ignore_ascii_case("to") || word.eq_ignore_ascii_case("in"));
+    let has_conversion = query.split_whitespace().any(|word| {
+        word.eq_ignore_ascii_case("to")
+            || word.eq_ignore_ascii_case("in")
+            || word.eq_ignore_ascii_case("as")
+    });
     has_operator || has_conversion
 }
 
@@ -160,8 +162,10 @@ mod tests {
         assert!(!is_plausible_math("pi to deg"));
 
         assert!(is_plausible_math("1+1"));
+        assert!(is_plausible_math("2 − 1"));
         assert!(is_plausible_math("1920*1.5+84"));
         assert!(is_plausible_math("5 ft to cm"));
+        assert!(is_plausible_math("5 ft as cm"));
         assert!(is_plausible_math("100 km in miles"));
         assert!(is_plausible_math("0xff to decimal"));
         assert!(is_plausible_math("2^10"));
@@ -189,10 +193,12 @@ mod tests {
     #[test]
     fn evaluates_supported_expressions_and_ignores_echoes() {
         assert_eq!(evaluate("1+1").as_deref(), Some("2"));
+        assert_eq!(evaluate("2 − 1").as_deref(), Some("1"));
         assert_eq!(evaluate("1920*1.5+84").as_deref(), Some("2964"));
         assert_eq!(evaluate("2^10").as_deref(), Some("1024"));
         assert_eq!(evaluate("0xff to decimal").as_deref(), Some("255"));
         assert_eq!(evaluate("5 ft to cm").as_deref(), Some("152.4 cm"));
+        assert_eq!(evaluate("5 ft as cm").as_deref(), Some("152.4 cm"));
         assert_eq!(evaluate("20% of 150").as_deref(), Some("30"));
 
         assert_eq!(evaluate("firefox"), None);
