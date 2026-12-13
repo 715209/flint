@@ -37,6 +37,7 @@ pub fn row(text: &str, providers: &[Box<dyn Provider>], usage: &Usage) -> Row {
         detail: String::new(),
         kind: "Text",
         actions,
+        enter: false,
         icon: Icon::Symbol(svg::Handle::from_memory(
             include_bytes!("../assets/icons/text.svg").as_slice(),
         )),

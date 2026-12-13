@@ -132,6 +132,7 @@ fn item(index: usize, line: &str, highlight: Vec<u32>) -> Item {
         detail: String::new(),
         kind: "",
         actions: vec![Action::new("default", "Select")],
+        enter: false,
         icon: Icon::None,
         preview: None,
         score: 0.0,

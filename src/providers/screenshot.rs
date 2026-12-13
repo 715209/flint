@@ -28,6 +28,7 @@ impl Provider for Screenshots {
                     detail: kind.detail().into(),
                     kind: "Command",
                     actions: vec![Action::new("default", "Run")],
+                    enter: false,
                     icon: Icon::Symbol(svg::Handle::from_memory(
                         include_bytes!("../../assets/icons/region.svg").as_slice(),
                     )),

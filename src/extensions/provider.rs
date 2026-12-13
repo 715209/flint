@@ -33,6 +33,8 @@ pub struct ExtensionProvider {
     text_actions: Vec<Action>,
     /// What each text action was last aimed at, shown when the extension answers late.
     text_targets: HashMap<String, Vec<Choice>>,
+    /// The query the process was last asked, to ask again from inside one of its rows.
+    asked: Option<(String, bool)>,
 }
 
 impl ExtensionProvider {
@@ -79,6 +81,7 @@ impl ExtensionProvider {
             armed: None,
             last_query: None,
             last_sent: None,
+            asked: None,
         }
     }
 
@@ -99,7 +102,21 @@ impl ExtensionProvider {
             return false;
         }
         self.last_sent = Some(current);
+        self.asked = Some((query.to_owned(), mode));
         true
+    }
+
+    /// Asks again for the rows a level was entered from, once they may have changed.
+    fn ask_again(&mut self) {
+        let Some((query, mode)) = self.asked.clone() else {
+            return;
+        };
+        let generation = self.host.as_ref().map_or(0, Host::changed_generation);
+        if self.should_send(&query, mode, generation)
+            && let Some(host) = &mut self.host
+        {
+            host.query(&query, mode);
+        }
     }
 
     fn command_key(index: usize) -> String {
@@ -128,6 +145,7 @@ impl ExtensionProvider {
             detail: self.detail_for(&key, &command.detail),
             kind: "Command",
             actions: vec![Action::new("default", "Run")],
+            enter: false,
             icon: self.icons.get(command.icon.as_deref()),
             preview: None,
             score: matched.score as f32,
@@ -160,6 +178,7 @@ impl ExtensionProvider {
             detail: self.detail_for(&key, &item.detail),
             kind: intern(item.kind.unwrap_or_else(|| self.manifest.title.to_owned())),
             actions: item_actions(item.action, item.alt_action, item.actions),
+            enter: !item.children.is_empty(),
             icon: if mode && self.manifest.layout == Layout::Grid {
                 self.icons.get_grid_thumbnail(item.icon.as_deref())
             } else {
@@ -168,6 +187,28 @@ impl ExtensionProvider {
             preview: item.preview.map(PathBuf::from),
             score,
         })
+    }
+
+    /// The rows inside `parent` that match `query`: in the extension's order while nothing
+    /// is typed, best match first after.
+    fn child_items(&self, parent: ProcessItem, query: &str) -> Vec<Item> {
+        let query = query.trim();
+        let mut matcher = Matcher::new(query);
+        let mut rows: Vec<Item> = parent
+            .children
+            .into_iter()
+            .filter_map(|item| {
+                let item = ProcessItem {
+                    score: None,
+                    ..item
+                };
+                self.process_item(item, &mut matcher, false, true)
+            })
+            .collect();
+        if !query.is_empty() {
+            rows.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+        rows
     }
 
     fn detail_for(&self, key: &str, detail: &str) -> String {
@@ -194,6 +235,7 @@ impl ExtensionProvider {
             detail: String::new(),
             kind: "Extension",
             actions: vec![Action::new("default", "Open")],
+            enter: false,
             icon: Icon::None,
             preview: None,
             score: matched.score as f32,
@@ -254,7 +296,7 @@ impl ExtensionProvider {
             .host
             .as_ref()
             .and_then(Host::snapshot)
-            .and_then(|snapshot| snapshot.items.into_iter().find(|item| item.key == item_key))
+            .and_then(|snapshot| find_item(snapshot.items, item_key))
         else {
             self.armed = None;
             return Effect::Hide;
@@ -433,10 +475,19 @@ impl Provider for ExtensionProvider {
         }
     }
 
+    fn children(&mut self, key: &str, query: &str, _cx: &Context<'_>) -> Option<Vec<Item>> {
+        let key = Self::item_key_value(key)?;
+        self.ask_again();
+        let snapshot = self.host.as_ref().and_then(Host::snapshot)?;
+        let parent = find_item(snapshot.items, key).filter(|item| !item.children.is_empty())?;
+        Some(self.child_items(parent, query))
+    }
+
     fn shown(&mut self) {
         self.armed = None;
         self.last_query = None;
         self.last_sent = None;
+        self.asked = None;
         if let Some(host) = &mut self.host {
             host.shown();
         }
@@ -476,6 +527,17 @@ fn item_actions(
         listed.push(Action::new(ALT_ACTION, intern(label)).shortcut(Shortcut::ShiftEnter));
     }
     listed
+}
+
+/// The item with `key`, at any depth.
+fn find_item(items: Vec<ProcessItem>, key: &str) -> Option<ProcessItem> {
+    items.into_iter().find_map(|item| {
+        if item.key == key {
+            Some(item)
+        } else {
+            find_item(item.children, key)
+        }
+    })
 }
 
 pub(crate) fn intern(value: String) -> &'static str {
@@ -722,6 +784,7 @@ mod tests {
                     preview: None,
                     score: None,
                     confirm: false,
+                    children: Vec::new(),
                 },
                 &mut matcher,
                 false,
@@ -748,6 +811,7 @@ mod tests {
                         preview: None,
                         score: None,
                         confirm: false,
+                        children: Vec::new(),
                     },
                     &mut matcher,
                     false,
@@ -772,6 +836,7 @@ mod tests {
                         preview: None,
                         score: Some(100.0),
                         confirm: false,
+                        children: Vec::new(),
                     },
                     &mut matcher,
                     false,
@@ -779,6 +844,73 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    fn process_item(key: &str, title: &str, children: Vec<ProcessItem>) -> ProcessItem {
+        ProcessItem {
+            key: key.into(),
+            title: title.into(),
+            detail: String::new(),
+            kind: None,
+            action: None,
+            alt_action: None,
+            actions: Vec::new(),
+            icon: None,
+            preview: None,
+            score: None,
+            confirm: false,
+            children,
+        }
+    }
+
+    #[test]
+    fn rows_with_children_can_be_stepped_into() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        let notify = Notify::new();
+        let config = Config::default();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let provider = ExtensionProvider::new(test_manifest(Vec::new()), notify, icons);
+        let device = || {
+            process_item(
+                "device",
+                "Headphones",
+                vec![
+                    process_item("device/toggle", "Disconnect", Vec::new()),
+                    process_item(
+                        "device/forget",
+                        "Forget device",
+                        vec![process_item("device/forget/sure", "Really", Vec::new())],
+                    ),
+                ],
+            )
+        };
+        let mut matcher = Matcher::new("");
+        let mut row = |item| {
+            provider
+                .process_item(item, &mut matcher, true, true)
+                .unwrap()
+        };
+        assert!(row(device()).enter);
+        assert!(!row(process_item("plain", "Plain", Vec::new())).enter);
+
+        let titles = |query: &str| -> Vec<(String, bool)> {
+            provider
+                .child_items(device(), query)
+                .into_iter()
+                .map(|item| (item.title, item.enter))
+                .collect()
+        };
+        assert_eq!(
+            titles(""),
+            [("Disconnect".into(), false), ("Forget device".into(), true)]
+        );
+        assert_eq!(titles(" forg "), [("Forget device".into(), true)]);
+        assert!(titles("zzz").is_empty());
+
+        let found = |key: &str| find_item(vec![device()], key).map(|item| item.title);
+        assert_eq!(found("device").as_deref(), Some("Headphones"));
+        assert_eq!(found("device/forget/sure").as_deref(), Some("Really"));
+        assert_eq!(found("missing"), None);
     }
 
     #[test]

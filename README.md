@@ -81,7 +81,17 @@ focused tile.
 | Enter | Runs the action on the selection |
 | Tab / Shift+Tab | Moves to the action tile to pick another action / back |
 | Down | Shows the list under the tiles, then moves through it |
-| Escape | Closes the list, then leaves the action tile, then hides the launcher |
+| Right | Steps into the selected row when it is marked with `›`: a folder's contents, a Bluetooth device's actions, a media player's controls |
+| Left | Steps back out, with what was typed and selected before |
+| Escape | Closes the list, then leaves the action tile, then steps back out, then hides the launcher |
+
+Right and Left are still the text cursor's keys. Right steps in only when the cursor is at
+the end of what is typed (or nothing is typed) and the selected row has a `›`; Left steps
+back only when the cursor is at the start. Anywhere else, with Shift or Ctrl held, or while
+a key is held down and repeating, they move the cursor as usual, so a held arrow stops at the
+end of the text instead of stepping on. Inside a row, typing filters what it lists, Right
+goes deeper where there is a `›`, and Backspace on an empty filter steps back like Left. In
+a grid the arrows move between cells.
 
 Modes such as clipboard history and GIFs open with their list showing.
 
@@ -180,7 +190,8 @@ file and folder names, and the folders on the way: `taxes summary` finds
 - The main search also shows up to three files, for a query of three or more characters whose
   words each start a word of the name.
 - A query starting with `/` or `~/` browses that folder instead, in the main search as well;
-  what follows the last slash filters it. **Browse** on a folder steps into it.
+  what follows the last slash filters it. Right on a folder, or its **Browse** action,
+  steps into it; Left steps back out.
 - Enter opens with the default application. The other actions are **Open With…**,
   **Show in Folder** and **Copy Path**.
 - The folders in `roots` are indexed in memory at startup and again when the launcher is shown

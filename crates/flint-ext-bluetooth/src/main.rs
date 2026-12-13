@@ -10,6 +10,8 @@ use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 const POWER: &str = "power";
 const TOGGLE: &str = "toggle";
 const FORGET: &str = "forget";
+/// Between the action and the device in the key of a row inside a device.
+const CHILD: char = '@';
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Forget runs only when it is chosen a second time, inside this window after the first.
 const FORGET_DELAY: Duration = Duration::from_millis(300);
@@ -242,22 +244,45 @@ impl State {
             None => "Not connected".into(),
         };
         let disconnect = pending.map_or(device.connected, |action| !action.target);
+        let toggle = if disconnect { "Disconnect" } else { "Connect" };
+        let forget = if armed {
+            "Confirm forget"
+        } else {
+            "Forget device"
+        };
         Item::new(path, &device.title)
-            .detail(detail)
-            .add_action(Action::new(
-                TOGGLE,
-                if disconnect { "Disconnect" } else { "Connect" },
-            ))
-            .add_action(Action::new(
-                FORGET,
-                if armed {
-                    "Confirm forget"
-                } else {
-                    "Forget device"
-                },
-            ))
+            .detail(&detail)
+            .add_action(Action::new(TOGGLE, toggle))
+            .add_action(Action::new(FORGET, forget))
             .icon(device.icon)
+            .child(
+                Item::new(child_key(TOGGLE, path), toggle)
+                    .detail(&detail)
+                    .add_action(Action::new(TOGGLE, toggle))
+                    .icon(device.icon),
+            )
+            .child(
+                // The title stays put while the action asks again, so a filter keeps the row.
+                Item::new(child_key(FORGET, path), "Forget device")
+                    .detail(if armed {
+                        detail.as_str()
+                    } else {
+                        "Removes the pairing"
+                    })
+                    .add_action(Action::new(FORGET, forget))
+                    .icon("edit-delete"),
+            )
     }
+}
+
+/// The key of the row inside a device that runs `action` on it.
+fn child_key(action: &str, device: &str) -> String {
+    format!("{action}{CHILD}{device}")
+}
+
+/// The device a row belongs to: the device's own row, or one inside it.
+fn device_key(key: &str) -> &str {
+    key.split_once(CHILD).map_or(key, |(_, device)| device)
 }
 
 #[derive(Default)]
@@ -316,6 +341,7 @@ impl Extension for Bluetooth {
     }
 
     fn run_action(&mut self, key: &str, action: &str) -> Effect {
+        let key = device_key(key);
         let Some(handle) = self.handle.clone() else {
             return Effect::Stay;
         };
@@ -446,6 +472,48 @@ mod tests {
         let search = state.rows("airpods", false);
         assert_eq!(search, rows[1..]);
         assert!(search.iter().all(|r| r.score.is_none()));
+    }
+
+    #[test]
+    fn a_device_lists_its_actions_as_rows_inside_it() {
+        let mut state = State::default();
+        state.replace(fixture(true));
+        assert!(row(&state, POWER).children.is_empty());
+        let inside: Vec<_> = row(&state, MAX)
+            .children
+            .iter()
+            .map(|r| (r.key.clone(), r.title.clone(), r.detail.clone()))
+            .collect();
+        assert_eq!(
+            inside,
+            [
+                (
+                    format!("toggle@{MAX}"),
+                    "Disconnect".into(),
+                    "Connected · 80%".into()
+                ),
+                (
+                    format!("forget@{MAX}"),
+                    "Forget device".into(),
+                    "Removes the pairing".into()
+                ),
+            ]
+        );
+        for child in row(&state, MAX).children {
+            assert_eq!(
+                labels(&child),
+                [(child.actions[0].id.as_str(), &*child.title)]
+            );
+            assert_eq!(device_key(&child.key), MAX);
+        }
+        assert_eq!(device_key(MAX), MAX);
+        assert_eq!(device_key(POWER), POWER);
+
+        assert!(matches!(state.forget(MAX, Instant::now()), Forget::Armed));
+        let forget = &row(&state, MAX).children[1];
+        assert_eq!(forget.title, "Forget device");
+        assert_eq!(labels(forget), [(FORGET, "Confirm forget")]);
+        assert_eq!(forget.detail, "Choose Forget again to remove this device");
     }
 
     #[test]

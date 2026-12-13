@@ -156,7 +156,10 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
     {"id": "forget", "label": "Forget", "shortcut": "delete"}
   ],
   "score": 150,
-  "confirm": false
+  "confirm": false,
+  "children": [
+    {"key": "toggle@/org/bluez/hci0/dev_AA", "title": "Disconnect"}
+  ]
 }
 ```
 
@@ -176,6 +179,13 @@ Only `key` and `title` are required.
   every query. When present it is used as is; a good fuzzy match of a short word scores
   around 100 to 200. Inside a mode, rows keep the order they were sent in.
 - `confirm`: the first Enter only asks for a second one.
+- `children`: what the Right arrow lists when the user steps into the item. Each child is an
+  item like any other (it can have `actions`, and `children` of its own) and is activated
+  by its own `key`, which must differ from every other key in the reply. flint filters
+  children by `title` itself as the user types; without a filter they keep the order they
+  were sent in. While the user is inside an item, flint keeps showing the children from the
+  latest `results`, so send `changed` when they change. Items without `children` cannot be
+  stepped into. An older flint ignores the field.
 
 Grid modes use square, cropped cells; the selected item's title shows in its tile. The
 launcher decodes the GIF/WebP previews of the cells in view off the UI thread and plays them
@@ -273,6 +283,9 @@ actions gets a single `Open` action that calls `activate`. `confirm` applies to 
 row, so an action that needs confirming on a row whose Enter does not (the bundled Bluetooth
 extension's `Forget device`) has to ask for a second choice itself. `open_url` opens a URL
 with `xdg-open` and waits for it, so call it from a thread.
+
+`Item::child` adds a row to what stepping into an item lists. The bundled Bluetooth extension
+lists a device's actions that way, and the media extension a player's controls.
 
 The bundled Rust extensions expose these actions, the first being the Enter action:
 

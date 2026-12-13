@@ -66,6 +66,7 @@ impl Provider for Calculator {
             detail: format!("= {query}"),
             kind: "Calculator",
             actions: vec![Action::new("default", "Copy result")],
+            enter: false,
             icon: Icon::Symbol(svg::Handle::from_memory(
                 include_bytes!("../../assets/icons/calc.svg").as_slice(),
             )),

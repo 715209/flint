@@ -181,6 +181,7 @@ impl Files {
                     Action::new(COPY, "Copy Path"),
                 ]
             },
+            enter: dir,
             icon: Icon::Symbol(if dir {
                 self.folder_icon.clone()
             } else {
@@ -318,6 +319,7 @@ impl Provider for Files {
                 detail: "Search files and folders".into(),
                 kind: "Command",
                 actions: vec![Action::new(OPEN, "Open")],
+                enter: false,
                 icon: Icon::Symbol(self.folder_icon.clone()),
                 preview: None,
                 score: matched.score as f32,
@@ -364,12 +366,21 @@ impl Provider for Files {
         }
     }
 
+    fn children(&mut self, key: &str, query: &str, _cx: &Context) -> Option<Vec<Item>> {
+        let filter = query.trim();
+        // No name has a slash in it; as part of the path it would list another folder.
+        Path::new(key).is_dir().then(|| match filter.contains('/') {
+            true => Vec::new(),
+            false => self.browse(&format!("{key}/{filter}")),
+        })
+    }
+
     fn activate(&mut self, key: &str, action: &str, _cx: &Context) -> Effect {
         if key.is_empty() {
             return Effect::Enter(MODE);
         }
         match action {
-            BROWSE => return Effect::Query(format!("{}/", shorten(key, &self.home))),
+            BROWSE => return Effect::Browse,
             COPY => crate::clipboard::copy_text(key.to_owned(), false),
             REVEAL => reveal(key.to_owned()),
             _ => open(key),
@@ -699,22 +710,36 @@ mod tests {
     }
 
     #[test]
-    fn browse_action_puts_the_folder_in_the_query() {
-        let tree = Tree::new("action", &["docs/a.txt"]);
+    fn folders_can_be_stepped_into_and_list_their_contents() {
+        let tree = Tree::new("children", &["docs/a.txt", "docs/deep/b.txt", "c.txt"]);
         let mut files = tree.files(tree.scan());
         let config = crate::config::Config::default();
         let cx = Context {
             config: &config,
             compositor: None,
         };
+        let rows = files.list("~/", &cx);
+        let enters: Vec<(&str, bool)> = rows
+            .iter()
+            .map(|row| (row.title.as_str(), row.enter))
+            .collect();
+        assert_eq!(enters, [("docs", true), ("c.txt", false)]);
+
         let docs = tree.0.join("docs");
-        match files.activate(docs.to_str().unwrap(), BROWSE, &cx) {
-            Effect::Query(query) => assert_eq!(query, "~/docs/"),
-            _ => panic!("expected a query"),
-        }
-        let rows = files.list("~/docs/", &cx);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title, "a.txt");
+        let docs = docs.to_str().unwrap();
+        assert!(matches!(files.activate(docs, BROWSE, &cx), Effect::Browse));
+        let titles =
+            |rows: Vec<Item>| -> Vec<String> { rows.into_iter().map(|row| row.title).collect() };
+        let inside = files.children(docs, "", &cx).unwrap();
+        assert!(inside[0].enter && !inside[1].enter);
+        assert_eq!(titles(inside), ["deep", "a.txt"]);
+        assert_eq!(titles(files.children(docs, "a", &cx).unwrap()), ["a.txt"]);
+        assert!(files.children(docs, "../", &cx).unwrap().is_empty());
+        assert!(files.children(docs, "deep/", &cx).unwrap().is_empty());
+        let deep = format!("{docs}/deep");
+        assert_eq!(titles(files.children(&deep, "", &cx).unwrap()), ["b.txt"]);
+        assert!(files.children(&format!("{docs}/a.txt"), "", &cx).is_none());
+        assert!(files.children(&format!("{docs}/gone"), "", &cx).is_none());
     }
 
     #[test]

@@ -8,6 +8,9 @@ use unicode_casefold::UnicodeCaseFold;
 
 use mpris::SessionBus;
 
+/// The key scope of the rows inside a player.
+const INSIDE: &str = "player";
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Playback {
     title: String,
@@ -163,6 +166,7 @@ impl Extension for Media {
     fn run_action(&mut self, key: &str, action: &str) -> Effect {
         let mut parts = key.splitn(3, ':');
         let scope = parts.next().unwrap_or_default();
+        let listed = matches!(scope, "mode" | INSIDE);
         let command = match action {
             "play" => Some(Command::Play),
             "pause" => Some(Command::Pause),
@@ -170,11 +174,11 @@ impl Extension for Media {
             "previous" => Some(Command::Previous),
             "shuffle" => Some(Command::Shuffle),
             "stop" => Some(Command::Stop),
-            "play-pause" if scope == "mode" => Some(Command::PlayPause),
-            "switch" if scope == "mode" => Some(Command::Switch),
+            "play-pause" if listed => Some(Command::PlayPause),
+            "switch" if listed => Some(Command::Switch),
             _ => None,
         };
-        if matches!(scope, "search" | "mode")
+        if matches!(scope, "search" | "mode" | INSIDE)
             && let (Some(command), Some(name)) = (command, parts.nth(1))
             && !name.is_empty()
         {
@@ -225,7 +229,7 @@ fn work(
 }
 
 fn scope_effect(scope: &str) -> Effect {
-    if scope == "mode" {
+    if matches!(scope, "mode" | INSIDE) {
         Effect::Stay
     } else {
         Effect::Hide
@@ -259,6 +263,35 @@ fn join(parts: &[&str], separator: &str) -> String {
 
 fn row(scope: &str, command: Command, player: &str, title: impl Into<String>) -> Item {
     Item::new(format!("{scope}:{}:{player}", command.key()), title)
+}
+
+/// A player's controls as the rows inside it, one for each of its actions.
+fn inside(mut item: Item, player: &str) -> Item {
+    item.children = item
+        .actions
+        .iter()
+        .map(|action| {
+            let child = Item::new(format!("{INSIDE}:{}:{player}", action.id), &action.label)
+                .add_action(action.clone());
+            match control_icon(&action.id) {
+                Some(icon) => child.icon(icon),
+                None => child,
+            }
+        })
+        .collect();
+    item
+}
+
+fn control_icon(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "play" | "play-pause" => "media-playback-start",
+        "pause" => "media-playback-pause",
+        "next" => "media-skip-forward",
+        "previous" => "media-skip-backward",
+        "shuffle" => "media-playlist-shuffle",
+        "stop" => "media-playback-stop",
+        _ => return None,
+    })
 }
 
 /// The row's own command first (what Enter runs), then the active player's other controls.
@@ -358,7 +391,7 @@ fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
         shuffles,
     );
     let mut rows = vec![
-        now_playing,
+        inside(now_playing, name),
         control("mode", toggle, name, None, toggle, shuffles),
         control("mode", Command::Next, name, None, toggle, shuffles),
         control("mode", Command::Previous, name, None, toggle, shuffles),
@@ -396,7 +429,7 @@ fn rows(state: &State, query: &str, mode: bool) -> Vec<Item> {
                 ]
                 .map(Command::action)
                 .to_vec();
-                item
+                inside(item, other)
             }),
     );
     if !query.is_empty() {
@@ -654,6 +687,84 @@ mod tests {
         assert_eq!(controller.refresh(&backend).active.unwrap().name, "spotify");
         backend.entries.clear();
         assert_eq!(controller.refresh(&backend), State::default());
+    }
+
+    #[test]
+    fn players_list_their_controls_as_rows_inside_them() {
+        let mut media = media(vec![
+            ("spotify", playback("Playing", Some(false))),
+            ("vlc", playback("Paused", None)),
+        ]);
+        let rows = media.query("", true);
+        let inside = |row: &Item| -> Vec<(String, String)> {
+            row.children
+                .iter()
+                .map(|child| {
+                    assert_eq!(
+                        labels(child),
+                        [(child.actions[0].id.as_str(), &*child.title)]
+                    );
+                    (child.key.clone(), child.title.clone())
+                })
+                .collect()
+        };
+        let keyed = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(key, title)| ((*key).to_owned(), (*title).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            inside(&rows[0]),
+            keyed(&[
+                ("player:play-pause:spotify", "Pause"),
+                ("player:next:spotify", "Next"),
+                ("player:previous:spotify", "Previous"),
+                ("player:shuffle:spotify", "Shuffle"),
+                ("player:stop:spotify", "Stop"),
+            ])
+        );
+        assert_eq!(
+            rows[0].children[0].icon.as_deref(),
+            Some("media-playback-start")
+        );
+        let switch = rows.last().unwrap();
+        assert_eq!(switch.title, "Switch to Vlc");
+        assert_eq!(
+            inside(switch)[0],
+            keyed(&[("player:switch:vlc", "Switch")])[0]
+        );
+        assert_eq!(inside(switch).len(), 5);
+        // The plain control rows are what they do; there is nothing inside them.
+        assert!(
+            rows[1..rows.len() - 1]
+                .iter()
+                .all(|row| row.children.is_empty())
+        );
+        assert!(
+            media
+                .query("pause", false)
+                .iter()
+                .all(|row| row.children.is_empty())
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        media.requests = Some(sender);
+        assert_eq!(
+            media.run_action("player:play-pause:spotify", "play-pause"),
+            Effect::Stay
+        );
+        assert_eq!(
+            media.run_action("player:switch:vlc", "switch"),
+            Effect::Stay
+        );
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [
+                Request::Action(Command::PlayPause, "spotify".into()),
+                Request::Action(Command::Switch, "vlc".into()),
+            ]
+        );
     }
 
     #[test]
