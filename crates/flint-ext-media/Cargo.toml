@@ -1,0 +1,9 @@
+[package]
+name = "flint-ext-media"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+flint-extension = { path = "../flint-extension" }
+unicode-casefold = "0.2"
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
