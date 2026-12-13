@@ -57,8 +57,9 @@ binds {
 
 ## Usage
 
-`flint daemon` is the resident process; `flint toggle`, `flint show`, `flint hide` and
-`flint quit` control it over a Unix socket at `$XDG_RUNTIME_DIR/flint.sock`.
+`flint daemon` is the resident process; `flint toggle`, `flint show [mode]`, `flint hide` and
+`flint quit` control it over a Unix socket at `$XDG_RUNTIME_DIR/flint.sock`. A mode name opens
+the launcher directly in that provider's mode.
 
 ### Screenshots
 

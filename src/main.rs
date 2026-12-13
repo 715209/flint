@@ -4,6 +4,7 @@ mod compositor;
 mod config;
 mod history;
 mod ipc;
+mod providers;
 mod results;
 mod screenshot;
 mod search;
@@ -18,7 +19,8 @@ Usage: flint <command>
 
   daemon   Run the launcher in the background (start this once per session)
   toggle   Show the launcher, or hide it when it is open
-  show     Show the launcher
+  show [mode]
+           Show the launcher, optionally in a provider mode
   hide     Hide the launcher
   quit     Stop the daemon
   screenshot region|window|screen

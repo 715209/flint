@@ -24,6 +24,7 @@ use crate::compositor::{self, Compositor, WindowInfo};
 use crate::config::Config;
 use crate::history::History;
 use crate::ipc;
+use crate::providers::{self, Context, Effect, Icon, Notify, Provider};
 use crate::results::{self, Row, Target};
 use crate::screenshot::{self, Kind};
 use crate::selector::{self, Selector};
@@ -80,12 +81,14 @@ pub fn run() -> Result<(), iced_layershell::Error> {
 #[derive(Debug, Clone)]
 enum Message {
     Ipc(ipc::Command),
+    ProvidersChanged,
     Indexed(Arc<AppIndex>),
     Query(String),
     Move(isize),
     Select(usize),
     Activate,
     Hide,
+    LeaveMode,
     WindowOpened,
     WindowClosed(window::Id),
     Frame(Instant),
@@ -104,7 +107,9 @@ struct Flint {
     history: History,
     compositor: Option<Arc<dyn Compositor>>,
     search_icon: svg::Handle,
-    region_icon: svg::Handle,
+    _notify: Notify,
+    providers: Vec<Box<dyn Provider>>,
+    mode: Option<usize>,
 
     /// The launcher surface, when shown.
     window: Option<window::Id>,
@@ -127,6 +132,8 @@ struct Flint {
 impl Flint {
     fn boot() -> (Self, Task<Message>) {
         let config = Config::load();
+        let notify = Notify::new();
+        let providers = providers::all(notify.clone());
         let state = Self {
             palette: Palette::new(&config),
             index: Arc::default(),
@@ -135,9 +142,9 @@ impl Flint {
             search_icon: svg::Handle::from_memory(
                 include_bytes!("../assets/icons/search.svg").as_slice(),
             ),
-            region_icon: svg::Handle::from_memory(
-                include_bytes!("../assets/icons/region.svg").as_slice(),
-            ),
+            _notify: notify,
+            providers,
+            mode: None,
             window: None,
             selector: None,
             windows: Vec::new(),
@@ -167,6 +174,7 @@ impl Flint {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             Subscription::run(ipc_commands).map(Message::Ipc),
+            Subscription::run(providers::changes).map(|_| Message::ProvidersChanged),
             window::open_events().map(|_| Message::WindowOpened),
             window::close_events().map(Message::WindowClosed),
         ];
@@ -200,10 +208,17 @@ impl Flint {
                 (ipc::Command::Screenshot(kind), _) => self.screenshot(kind),
                 // The selector owns the screen until it is answered.
                 _ if self.selector.is_some() => Task::none(),
-                (ipc::Command::Show | ipc::Command::Toggle, None) => self.show(),
+                (ipc::Command::Show(mode), _) => self.show_command(mode.as_deref()),
+                (ipc::Command::Toggle, None) => self.show(),
                 (ipc::Command::Hide | ipc::Command::Toggle, Some(_)) => self.hide(),
                 _ => Task::none(),
             },
+            Message::ProvidersChanged => {
+                if self.window.is_some() {
+                    self.refresh();
+                }
+                Task::none()
+            }
             Message::Indexed(index) => {
                 self.index = index;
                 if self.window.is_some() {
@@ -217,6 +232,17 @@ impl Flint {
                 self.scroll = 0;
                 self.slide = None;
                 self.refresh();
+                Task::none()
+            }
+            Message::LeaveMode => {
+                if self.mode.is_some() && self.query.is_empty() {
+                    self.mode = None;
+                    self.query.clear();
+                    self.selected = 0;
+                    self.scroll = 0;
+                    self.slide = None;
+                    self.refresh();
+                }
                 Task::none()
             }
             Message::Move(delta) => {
@@ -306,11 +332,15 @@ impl Flint {
             .map(|c| c.windows())
             .unwrap_or_default();
         self.query.clear();
+        self.mode = None;
         self.selected = 0;
         self.scroll = 0;
         self.slide = None;
         self.now = Instant::now();
         self.shown_at = self.now - FADE_HEAD_START;
+        for provider in &mut self.providers {
+            provider.shown();
+        }
         self.refresh();
 
         let (id, open) = Message::layershell_open(NewLayerShellSettings {
@@ -326,6 +356,36 @@ impl Flint {
         });
         self.window = Some(id);
         open
+    }
+
+    fn show_command(&mut self, name: Option<&str>) -> Task<Message> {
+        let mode = name.and_then(|name| {
+            self.providers
+                .iter()
+                .position(|provider| provider.mode().is_some_and(|mode| mode.name == name))
+        });
+        if let Some(name) = name
+            && mode.is_none()
+        {
+            eprintln!("flint: unknown mode {name:?}; showing normal results");
+        }
+        if self.window.is_some() {
+            if name.is_some() {
+                self.mode = mode;
+                self.query.clear();
+                self.selected = 0;
+                self.scroll = 0;
+                self.slide = None;
+                self.refresh();
+            }
+            return Task::none();
+        }
+        let task = self.show();
+        if name.is_some() {
+            self.mode = mode;
+            self.refresh();
+        }
+        task
     }
 
     fn hide(&mut self) -> Task<Message> {
@@ -408,11 +468,10 @@ impl Flint {
     }
 
     fn activate(&mut self) -> Task<Message> {
-        let Some(row) = self.rows.get(self.selected) else {
+        let Some(target) = self.rows.get(self.selected).map(|row| row.target.clone()) else {
             return Task::none();
         };
-        match row.target {
-            Target::Screenshot(kind) => return self.screenshot(kind),
+        match target {
             Target::App(i) => {
                 let app = &self.index.apps[i];
                 match apps::launch(app, &self.config) {
@@ -427,12 +486,68 @@ impl Flint {
                     eprintln!("flint: failed to focus window {id}: {e}");
                 }
             }
+            Target::Provider { provider, key } => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let Some(provider) = self.providers.get_mut(provider) else {
+                    return Task::none();
+                };
+                let effect = provider.activate(&key, &cx);
+                return self.apply_effect(effect);
+            }
         }
         self.hide()
     }
 
+    fn apply_effect(&mut self, effect: Effect) -> Task<Message> {
+        match effect {
+            Effect::Hide => self.hide(),
+            Effect::Stay => {
+                self.refresh();
+                Task::none()
+            }
+            Effect::Enter(name) => {
+                if let Some(index) = self
+                    .providers
+                    .iter()
+                    .position(|provider| provider.mode().is_some_and(|mode| mode.name == name))
+                {
+                    self.mode = Some(index);
+                    self.query.clear();
+                    self.selected = 0;
+                    self.scroll = 0;
+                    self.slide = None;
+                    self.refresh();
+                }
+                Task::none()
+            }
+            Effect::Screenshot(kind) => self.screenshot(kind),
+        }
+    }
+
     fn refresh(&mut self) {
-        self.rows = results::rank(&self.query, &self.index, &self.windows, &self.history);
+        let cx = Context {
+            config: &self.config,
+            compositor: self.compositor.as_ref(),
+        };
+        self.rows = if let Some(index) = self.mode {
+            self.providers
+                .get_mut(index)
+                .map_or_else(Vec::new, |provider| {
+                    providers::rank_mode(index, provider.as_mut(), &self.query, &cx)
+                })
+        } else {
+            results::rank(
+                &self.query,
+                &self.index,
+                &self.windows,
+                &self.history,
+                &mut self.providers,
+                &cx,
+            )
+        };
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.keep_selection_visible();
     }
@@ -496,7 +611,7 @@ impl Flint {
         let fade = self.fade();
         let p = self.palette.faded(fade);
 
-        let input = row![
+        let mut input = row![
             svg(self.search_icon.clone())
                 .width(20)
                 .height(20)
@@ -505,32 +620,56 @@ impl Flint {
                     // Blended by hand: the svg color filter ignores alpha.
                     color: Some(mix(p.panel, p.text, 0.5))
                 }),
-            text_input("Search", &self.query)
-                .id(INPUT_ID)
-                .on_input(Message::Query)
-                .on_submit(Message::Activate)
-                .size(20)
-                .padding(0)
-                .style(move |_, _| text_input::Style {
-                    background: Background::Color(Color::TRANSPARENT),
-                    border: Border::default(),
-                    icon: p.text,
-                    placeholder: p.dim(0.35),
-                    value: p.text,
-                    selection: Color {
-                        a: 0.35,
-                        ..p.accent
-                    },
-                }),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
         .height(INPUT_HEIGHT)
         .padding(Padding::from([0, 16]));
+        if let Some(label) = self
+            .mode
+            .and_then(|index| self.providers.get(index))
+            .and_then(|provider| provider.mode())
+            .map(|mode| mode.label)
+        {
+            input = input.push(
+                container(text(label).size(13).color(p.accent))
+                    .padding(Padding::from([2, 8]))
+                    .style(move |_| container::Style {
+                        border: border::rounded(6).color(p.accent).width(1),
+                        ..Default::default()
+                    }),
+            );
+        }
+        input = input.push(
+            text_input(
+                if self.mode.is_some() {
+                    "Filter"
+                } else {
+                    "Search"
+                },
+                &self.query,
+            )
+            .id(INPUT_ID)
+            .on_input(Message::Query)
+            .on_submit(Message::Activate)
+            .size(20)
+            .padding(0)
+            .style(move |_, _| text_input::Style {
+                background: Background::Color(Color::TRANSPARENT),
+                border: Border::default(),
+                icon: p.text,
+                placeholder: p.dim(0.35),
+                value: p.text,
+                selection: Color {
+                    a: 0.35,
+                    ..p.accent
+                },
+            }),
+        );
 
         let visible = self.config.max_results.max(1);
         let list: Element<'_, Message> = if self.rows.is_empty() {
-            let label = if self.query.trim().is_empty() {
+            let label = if self.query.trim().is_empty() && self.mode.is_none() {
                 "No applications found"
             } else {
                 "No results"
@@ -566,11 +705,10 @@ impl Flint {
             .into()
         };
 
-        let action = match self.rows.get(self.selected).map(|r| &r.target) {
-            Some(Target::Window(_)) => "Focus",
-            Some(Target::Screenshot(_)) => "Run",
-            _ => "Open",
-        };
+        let action = self
+            .rows
+            .get(self.selected)
+            .map_or("Open", |row| row.action);
         let footer = container(
             row![
                 Space::new().width(Length::Fill),
@@ -615,14 +753,14 @@ impl Flint {
     fn row<'a>(&'a self, i: usize, row: &'a Row, p: Palette, fade: f32) -> Element<'a, Message> {
         let selected = i == self.selected;
 
-        let icon: Element<'_, Message> = match (&row.icon, &row.target) {
-            (Some(handle), _) => image(handle.clone())
+        let icon: Element<'_, Message> = match &row.icon {
+            Icon::Image(handle) => image(handle.clone())
                 .width(26)
                 .height(26)
                 .opacity(fade)
                 .into(),
-            (None, Target::Screenshot(_)) => container(
-                svg(self.region_icon.clone())
+            Icon::Symbol(handle) => container(
+                svg(handle.clone())
                     .width(20)
                     .height(20)
                     .opacity(fade)
@@ -632,7 +770,7 @@ impl Flint {
             )
             .center(26)
             .into(),
-            (None, _) => Space::new().width(26).height(26).into(),
+            Icon::None => Space::new().width(26).height(26).into(),
         };
 
         let title = rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
@@ -645,7 +783,7 @@ impl Flint {
             .line_height(LineHeight::Absolute(20.0.into()))
             .color(p.dim(0.45))
             .wrapping(Wrapping::None);
-        let kind = text(row.kind())
+        let kind = text(row.kind)
             .size(12)
             .color(p.dim(if selected { 0.8 } else { 0.4 }));
 
@@ -752,6 +890,7 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
     };
     match key.as_ref() {
         keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
+        keyboard::Key::Named(Named::Backspace) => Some(Message::LeaveMode),
         keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(1)),
         keyboard::Key::Named(Named::ArrowUp) => Some(Message::Move(-1)),
         keyboard::Key::Named(Named::Tab) if modifiers.shift() => Some(Message::Move(-1)),
