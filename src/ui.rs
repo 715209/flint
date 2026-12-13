@@ -1090,7 +1090,8 @@ impl Flint {
             0.0
         };
         (
-            2.0 * TILE_WIDTH + TILE_GAP + 2.0 * CARD_PADDING,
+            // Never wider than the surface leaves room for.
+            (2.0 * TILE_WIDTH + TILE_GAP + 2.0 * CARD_PADDING).min(self.config.width),
             TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
         )
     }
@@ -1234,6 +1235,7 @@ impl Flint {
                 .padding(CARD_PADDING)
                 .width(card_width)
                 .height(card_height)
+                .clip(true)
                 .style(move |_| panel_style(p)),
         ]
         .spacing(LIST_GAP)
