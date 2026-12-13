@@ -1,5 +1,5 @@
 name = "emoji"
 title = "Emoji"
-exec = ["python3", "main.py"]
+exec = ["flint-ext-emoji"]
 search = true
 mode = true

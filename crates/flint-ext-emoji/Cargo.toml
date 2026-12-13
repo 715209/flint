@@ -1,0 +1,8 @@
+[package]
+name = "flint-ext-emoji"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+emojis = { version = "0.9", default-features = false }
+flint-extension = { path = "../flint-extension" }

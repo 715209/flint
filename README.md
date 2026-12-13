@@ -104,9 +104,10 @@ engines = { mdn = "https://developer.mozilla.org/en-US/search?q={query}" }
 
 ### Emoji and symbols
 
-Open **Emoji** from the launcher or run `flint show emoji`. Type word prefixes like
-`grin face` to filter the picker, or use `:fire` in the main search. Press Enter to
-copy the selected character. The picker works offline and has no extension settings.
+Open **Emoji** from the launcher or run `flint show emoji`. Filter by name or
+shortcode (for example, `grin face` or `tada`), or use `:fire` in the main search.
+The picker also matches typed symbols like `±`. Press Enter to copy the selected
+character. The picker works offline and has no extension settings.
 
 ## Development
 

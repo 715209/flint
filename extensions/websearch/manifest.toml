@@ -1,4 +1,4 @@
 name = "websearch"
 title = "Web Search"
-exec = ["python3", "main.py"]
+exec = ["flint-ext-websearch"]
 search = true
