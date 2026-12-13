@@ -4,13 +4,17 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Value, open_url, run};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 const ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const CACHE_SIZE: usize = 64;
 const RESULT_KEY: &str = "translation:";
+const WEB_PAGE: &str = "https://translate.google.com/";
+const COPY: &str = "copy";
+const OPEN: &str = "open";
 const INVALID_RESPONSE: &str = "Unexpected response from Google Translate";
 
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
@@ -128,16 +132,28 @@ fn language_name(code: &str) -> &str {
     }
 }
 
-fn row(key: impl Into<String>, title: impl Into<String>, action: &str) -> Item {
-    Item::new(key, title)
-        .kind("Translate")
-        .action(action)
-        .score(200.0)
+fn row(key: impl Into<String>, title: impl Into<String>) -> Item {
+    Item::new(key, title).kind("Translate").score(200.0)
+}
+
+/// A row that only reports progress or an error; Enter keeps the launcher open.
+fn status_row(key: &str, title: &str, label: &str) -> Item {
+    row(key, title).add_action(Action::new("none", label))
+}
+
+fn web_url(text: &str, target: &str) -> String {
+    let encode = |part| utf8_percent_encode(part, NON_ALPHANUMERIC);
+    format!(
+        "{WEB_PAGE}?sl=auto&tl={}&text={}&op=translate",
+        encode(target),
+        encode(text)
+    )
 }
 
 #[derive(Default)]
 struct State {
-    cache: VecDeque<(Query, Item)>,
+    /// The query, its row, and the language it was translated to.
+    cache: VecDeque<(Query, Item, String)>,
     active: Option<Query>,
     generation: u64,
     cancel: Option<Sender<()>>,
@@ -168,7 +184,7 @@ impl State {
             self.cancel();
             self.active = Some(query.clone());
             self.result = None;
-            if let Some(index) = self.cache.iter().position(|(key, _)| key == &query) {
+            if let Some(index) = self.cache.iter().position(|(key, _, _)| key == &query) {
                 let entry = self.cache.remove(index).expect("cache entry exists");
                 self.previous = Some(entry.1.clone());
                 self.result = Some(entry.1.clone());
@@ -188,8 +204,17 @@ impl State {
             .as_ref()
             .or(self.previous.as_ref())
             .cloned()
-            .unwrap_or_else(|| row("pending", "Translating…", "Wait"));
+            .unwrap_or_else(|| status_row("pending", "Translating…", "Wait"));
         (vec![item], job)
+    }
+
+    /// The web page for the translation shown in the row with this key.
+    fn web_url(&self, key: &str) -> Option<String> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|(_, item, _)| item.key == key)
+            .map(|(query, _, target)| web_url(&query.text, target))
     }
 }
 
@@ -228,7 +253,11 @@ impl Job {
         };
         let result = translation.map(|(translated, source, target)| {
             let detail = format!("{} → {}", language_name(&source), language_name(target));
-            row(format!("{RESULT_KEY}{translated}"), translated, "Copy").detail(detail)
+            let item = row(format!("{RESULT_KEY}{translated}"), translated)
+                .detail(detail)
+                .add_action(Action::new(COPY, "Copy"))
+                .add_action(Action::new(OPEN, "Open in Google Translate"));
+            (item, target.to_owned())
         });
 
         {
@@ -238,15 +267,15 @@ impl Job {
             }
             state.cancel = None;
             state.result = Some(match result {
-                Ok(item) => {
+                Ok((item, target)) => {
                     state.previous = Some(item.clone());
-                    state.cache.push_back((self.query, item.clone()));
+                    state.cache.push_back((self.query, item.clone(), target));
                     if state.cache.len() > CACHE_SIZE {
                         state.cache.pop_front();
                     }
                     item
                 }
-                Err(error) => row("failed", "Translation failed", "Stay").detail(error),
+                Err(error) => status_row("failed", "Translation failed", "Stay").detail(error),
             });
         }
         changed();
@@ -258,6 +287,7 @@ struct Translate {
     target: String,
     alt_target: String,
     state: Arc<Mutex<State>>,
+    open: fn(&str),
 }
 
 impl Default for Translate {
@@ -267,6 +297,7 @@ impl Default for Translate {
             target: "en".into(),
             alt_target: "nl".into(),
             state: Arc::default(),
+            open: open_url,
         }
     }
 }
@@ -306,14 +337,26 @@ impl Extension for Translate {
         items
     }
 
-    fn activate(&mut self, key: &str) -> Effect {
-        if let Some(text) = key.strip_prefix(RESULT_KEY) {
-            if let Some(handle) = &self.handle {
-                handle.copy(text, false);
+    fn run_action(&mut self, key: &str, action: &str) -> Effect {
+        let Some(text) = key.strip_prefix(RESULT_KEY) else {
+            return Effect::Stay;
+        };
+        match action {
+            COPY => {
+                if let Some(handle) = &self.handle {
+                    handle.copy(text, false);
+                }
             }
-            return Effect::Hide;
+            OPEN => {
+                let Some(url) = self.state.lock().unwrap().web_url(key) else {
+                    return Effect::Stay;
+                };
+                let open = self.open;
+                thread::spawn(move || open(&url));
+            }
+            _ => return Effect::Stay,
         }
-        Effect::Stay
+        Effect::Hide
     }
 
     fn shown(&mut self) {
@@ -483,7 +526,21 @@ mod tests {
         assert_eq!(item.title, "Matin et soir");
         assert_eq!(item.detail, "German → French");
         assert_eq!(item.kind.as_deref(), Some("Translate"));
-        assert_eq!(item.action.as_deref(), Some("Copy"));
+        assert_eq!(
+            item.actions,
+            [
+                Action::new("copy", "Copy"),
+                Action::new("open", "Open in Google Translate"),
+            ]
+        );
+        assert!(item.action.is_none());
+        assert_eq!(
+            state.web_url(&item.key).as_deref(),
+            Some(
+                "https://translate.google.com/?sl=auto&tl=fr&text=Morgen%20%26%20Abend&op=translate"
+            )
+        );
+        assert_eq!(state.web_url("translation:unknown"), None);
         assert_eq!(state.update(query("another query", "de")).0, items);
         state.reset();
         let (cached, job) = state.update(query("Morgen & Abend", "de"));
@@ -525,8 +582,11 @@ mod tests {
             Translate::default(),
             Cursor::new(
                 br#"{"type":"init"}
-{"type":"activate","key":"translation:Matin et soir"}
-{"type":"activate","key":"failed"}
+{"type":"activate","key":"translation:Matin et soir","action":"copy"}
+{"type":"activate","key":"failed","action":"none"}
+{"type":"activate","key":"failed","action":"copy"}
+{"type":"activate","key":"translation:Matin et soir","action":"unknown"}
+{"type":"activate","key":"translation:not cached","action":"open"}
 "#,
             ),
             output.clone(),
@@ -543,7 +603,36 @@ mod tests {
                 json!({"type":"copy","text":"Matin et soir","sensitive":false}),
                 json!({"type":"done","effect":"hide"}),
                 json!({"type":"done","effect":"stay"}),
+                json!({"type":"done","effect":"stay"}),
+                json!({"type":"done","effect":"stay"}),
+                json!({"type":"done","effect":"stay"}),
             ]
+        );
+    }
+
+    #[test]
+    fn open_passes_the_translation_page_to_the_opener_and_hides() {
+        static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut translate = Translate {
+            open: |url| OPENED.lock().unwrap().push(url.to_owned()),
+            ..Translate::default()
+        };
+        let (_, job) = translate.state.lock().unwrap().update(query("new", "nl"));
+        job.unwrap()
+            .run(&translate.state, "en", fetch_fixture, || {});
+        assert_eq!(
+            translate.run_action("translation:nieuw", "open"),
+            Effect::Hide
+        );
+        for _ in 0..300 {
+            if !OPENED.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *OPENED.lock().unwrap(),
+            ["https://translate.google.com/?sl=auto&tl=nl&text=new&op=translate"]
         );
     }
 }

@@ -124,8 +124,11 @@ Python helper.
 
 Media controls Spotify and other MPRIS players directly over the D-Bus session bus.
 Search for actions such as `pause spotify` or `skip`, or run `flint show media` to see
-the current track, control playback and shuffle, or switch players. Media has no
-extension-specific settings.
+the current track, control playback and shuffle, or switch players. Besides its own
+Enter action, every control row also lists the player's other actions (Play or Pause,
+Next, Previous, Shuffle when the player supports it, and Stop), and a **Switch to** row
+can send Play/Pause, Next, Previous, or Stop to that player without switching. Media
+has no extension-specific settings.
 
 ### Translate
 
@@ -133,6 +136,7 @@ Type `tr <text>` in main search, or use `tr:<language-code> <text>` to pick a ta
 for one query (for example, `tr:de good morning`). Open Translate mode with
 `flint show translate` to translate without a prefix. Only those translation queries
 are sent to Google Translate. Press Enter on a translation to copy it and close flint.
+Its other action, **Open in Google Translate**, opens the same text in the browser.
 
 ```toml
 [extensions.translate]
@@ -144,7 +148,8 @@ alt_target = "nl" # Used when the detected source is already the target.
 
 Type `gif <query>` to search KLIPY without making a request from the main search, then
 press Enter to open the animated grid. Run `flint show gifs` to browse trending GIFs.
-Enter copies a share link; Shift+Enter copies the GIF file.
+Enter copies a share link; Shift+Enter copies the GIF file. A GIF's third action,
+**Open in browser**, opens the share link with `xdg-open`.
 
 Get an API key at [partner.klipy.com](https://partner.klipy.com), then configure:
 
@@ -179,7 +184,7 @@ prefixes are `g` (Google), `ddg` (DuckDuckGo), `gh` (GitHub), `yt` (YouTube),
 `w` (Wikipedia), `nix` (NixOS packages), `nixopt` (NixOS options), `hm` (Home Manager
 options), `crates` (crates.io), and `rs` (docs.rs). Other queries get a low-priority web
 search row, and URLs and domains such as `example.com` also get an Open row.
-Both actions use `xdg-open`.
+Enter opens the row with `xdg-open`; **Copy link** copies its URL instead.
 
 Add or override prefixes with HTTP(S) URL templates containing `{query}`, and set
 the default prefix for the fallback search (defaults to `g`):
@@ -195,7 +200,8 @@ engines = { mdn = "https://developer.mozilla.org/en-US/search?q={query}" }
 Open **Emoji** from the launcher or run `flint show emoji`. Filter by name or
 shortcode (for example, `grin face` or `tada`), or use `:fire` in the main search.
 The picker also matches typed symbols like `±`. Press Enter to copy the selected
-character. The picker works offline and has no extension settings.
+character. **Copy name** and **Copy code point** copy its name (`fire`) or its code
+points (`U+1F525`) instead. The picker works offline and has no extension settings.
 
 ### Bluetooth
 
@@ -203,6 +209,10 @@ Open Bluetooth mode with `flint show bluetooth` or by selecting **Bluetooth** in
 main search. Toggle the adapter's power, or connect and disconnect paired devices.
 You can also search for a paired device by name directly from main search. Connected
 devices show their battery level when BlueZ reports it.
+
+Each device also has a **Forget device** action that removes its pairing. It has no
+shortcut, and it only runs when you choose it a second time within 10 seconds: the
+first time, the row asks you to choose Forget again.
 
 Requires BlueZ on the system bus. There are no `[extensions.bluetooth]` settings.
 

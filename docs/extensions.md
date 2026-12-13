@@ -183,7 +183,7 @@ Workspace membership uses `crates/*`, so an extension branch adds its crate dire
 manifest directory without editing the workspace list. A minimal Rust extension is:
 
 ```rust
-use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Shortcut, Value, run};
 
 struct Hello(Option<Handle>);
 
@@ -193,10 +193,19 @@ impl Extension for Hello {
     }
 
     fn query(&mut self, query: &str, _mode: bool) -> Vec<Item> {
-        vec![Item::new("hello", format!("Hello, {query}"))]
+        vec![
+            Item::new("hello", format!("Hello, {query}"))
+                .add_action(Action::new("greet", "Greet"))
+                .add_action(Action::new("copy", "Copy").shortcut(Shortcut::ShiftEnter)),
+        ]
     }
 
-    fn activate(&mut self, _key: &str) -> Effect {
+    fn run_action(&mut self, _key: &str, action: &str) -> Effect {
+        if action == "copy"
+            && let Some(handle) = &self.0
+        {
+            handle.copy("Hello", false);
+        }
         Effect::Hide
     }
 }
@@ -208,6 +217,27 @@ fn main() {
 
 `query` should return quickly from cached state. Run slow work on the extension's own threads,
 then call `Handle::changed()` after updating that state.
+
+List everything a row can do with `Item::add_action`; the first action added is the one Enter
+runs, and `run_action` receives the row's key and the chosen action's id. A row without
+actions gets a single `Open` action that calls `activate`. `confirm` applies to the whole
+row, so an action that needs confirming on a row whose Enter does not (the bundled Bluetooth
+extension's `Forget device`) has to ask for a second choice itself. `open_url` opens a URL
+with `xdg-open` and waits for it, so call it from a thread.
+
+The bundled Rust extensions expose these actions, the first being the Enter action:
+
+| Extension | Row | Actions |
+| --- | --- | --- |
+| bluetooth | Adapter | Turn on / Turn off |
+| bluetooth | Device | Connect / Disconnect, Forget device (chosen twice) |
+| emoji | Character | Copy, Copy name, Copy code point |
+| gifs | Search row | Search |
+| gifs | GIF | Copy link, Copy GIF (Shift+Enter), Open in browser |
+| media | Track and control rows | The row's control, then Play / Pause, Next, Previous, Shuffle, Stop |
+| media | Switch to player | Switch, Play/Pause, Next, Previous, Stop |
+| translate | Translation | Copy, Open in Google Translate |
+| websearch | Search or URL | Search / Open, Copy link |
 
 ## Python helper
 

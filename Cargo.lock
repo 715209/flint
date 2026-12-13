@@ -1192,6 +1192,7 @@ name = "flint-ext-translate"
 version = "0.1.0"
 dependencies = [
  "flint-extension",
+ "percent-encoding",
  "rustls",
  "serde_json",
  "ureq",

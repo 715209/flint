@@ -1,9 +1,7 @@
 use std::collections::HashMap;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::thread;
 
-use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Value, open_url, run};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::{Host, Url};
 
@@ -43,6 +41,8 @@ const ENGINES: &[(&str, &str, &str)] = &[
         "https://docs.rs/releases/search?query={query}",
     ),
 ];
+const OPEN: &str = "open";
+const COPY_LINK: &str = "copy-link";
 const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -102,24 +102,11 @@ fn direct_url(query: &str) -> Option<String> {
     .then_some(url)
 }
 
-fn open_url(url: &str) {
-    let child = Command::new("xdg-open")
-        .arg(url)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    let result = child.and_then(|mut child| child.wait());
-    if let Err(error) = result {
-        eprintln!("websearch: xdg-open failed: {error}");
-    }
-}
-
 struct WebSearch<Open> {
     engines: HashMap<String, (String, String)>,
     default: String,
     open: Open,
+    handle: Option<Handle>,
 }
 
 impl<Open> WebSearch<Open> {
@@ -128,6 +115,7 @@ impl<Open> WebSearch<Open> {
             engines: HashMap::new(),
             default: String::new(),
             open,
+            handle: None,
         };
         search.configure(settings);
         search
@@ -166,8 +154,9 @@ impl<Open> WebSearch<Open> {
 }
 
 impl<Open: FnOnce(&str) + Clone + Send + 'static> Extension for WebSearch<Open> {
-    fn init(&mut self, settings: &Value, _handle: Handle) {
+    fn init(&mut self, settings: &Value, handle: Handle) {
         self.configure(settings);
+        self.handle = Some(handle);
     }
 
     fn query(&mut self, query: &str, mode: bool) -> Vec<Item> {
@@ -190,12 +179,7 @@ impl<Open: FnOnce(&str) + Clone + Send + 'static> Extension for WebSearch<Open> 
 
         let mut rows = Vec::new();
         if let Some(url) = direct_url(query) {
-            rows.push(
-                Item::new(url, format!("Open {query}"))
-                    .kind("Web")
-                    .action("Open")
-                    .score(10000.0),
-            );
+            rows.push(web_item(url, format!("Open {query}"), "Open").score(10000.0));
         }
         rows.push(search_item(
             &self.engines[&self.default].1,
@@ -206,20 +190,35 @@ impl<Open: FnOnce(&str) + Clone + Send + 'static> Extension for WebSearch<Open> 
         rows
     }
 
-    fn activate(&mut self, key: &str) -> Effect {
-        let open = self.open.clone();
-        let url = key.to_owned();
-        thread::spawn(move || open(&url));
+    fn run_action(&mut self, key: &str, action: &str) -> Effect {
+        match action {
+            OPEN => {
+                let open = self.open.clone();
+                let url = key.to_owned();
+                thread::spawn(move || open(&url));
+            }
+            COPY_LINK => {
+                if let Some(handle) = &self.handle {
+                    handle.copy(key, false);
+                }
+            }
+            _ => return Effect::Stay,
+        }
         Effect::Hide
     }
 }
 
+/// A row whose key is the URL that Enter opens.
+fn web_item(url: impl Into<String>, title: String, open_label: &str) -> Item {
+    Item::new(url, title)
+        .kind("Web")
+        .add_action(Action::new(OPEN, open_label))
+        .add_action(Action::new(COPY_LINK, "Copy link"))
+}
+
 fn search_item(template: &str, terms: &str, title: String, score: f32) -> Item {
     let query = utf8_percent_encode(terms, QUERY_ENCODE_SET).to_string();
-    Item::new(template.replace("{query}", &query), title)
-        .kind("Web")
-        .action("Search")
-        .score(score)
+    web_item(template.replace("{query}", &query), title, "Search").score(score)
 }
 
 fn main() {
@@ -229,8 +228,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use flint_extension::run_with;
+    use std::io::{self, Cursor, Write};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn extension(settings: &str) -> WebSearch<impl FnOnce(&str) + Clone> {
         let settings = settings.parse().unwrap();
@@ -243,12 +257,11 @@ mod tests {
         let rows = ext.query("gh  Rust & café/+?# ~_.- ", false);
         assert_eq!(
             rows,
-            [Item::new(
+            [web_item(
                 "https://github.com/search?q=Rust%20%26%20caf%C3%A9%2F%2B%3F%23%20~_.-",
-                "Search GitHub for “Rust & café/+?# ~_.-”",
+                "Search GitHub for “Rust & café/+?# ~_.-”".into(),
+                "Search",
             )
-            .kind("Web")
-            .action("Search")
             .score(10000.0)]
         );
     }
@@ -288,12 +301,11 @@ mod tests {
             let rows = ext.query(query, false);
             assert_eq!(
                 rows,
-                [Item::new(
+                [web_item(
                     format!("https://www.google.com/search?q={encoded}"),
                     format!("Search the web for “{}”", query.trim()),
+                    "Search",
                 )
-                .kind("Web")
-                .action("Search")
                 .score(1.0)]
             );
         }
@@ -327,10 +339,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0],
-            Item::new("https://example.com", "Open example.com")
-                .kind("Web")
-                .action("Open")
-                .score(10000.0)
+            web_item("https://example.com", "Open example.com".into(), "Open").score(10000.0)
         );
         assert_eq!(rows[1].score, Some(1.0));
         assert_eq!(rows[1].key, "https://www.google.com/search?q=example.com");
@@ -373,15 +382,59 @@ mod tests {
     }
 
     #[test]
-    fn activation_passes_url_to_opener_and_hides() {
+    fn open_passes_url_to_opener_and_hides() {
         let (send, recv) = mpsc::channel();
         let mut ext = WebSearch::new(&Value::Null, move |url: &str| {
             send.send(url.to_owned()).unwrap()
         });
-        assert_eq!(ext.activate("https://example.com"), Effect::Hide);
+        assert_eq!(ext.run_action("https://example.com", "open"), Effect::Hide);
         assert_eq!(
             recv.recv_timeout(Duration::from_secs(1)).unwrap(),
             "https://example.com"
+        );
+        assert_eq!(
+            ext.run_action("https://example.com", "unknown"),
+            Effect::Stay
+        );
+        assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn rows_open_first_and_copy_link_copies_without_opening() {
+        let rows = extension("{}").query("example.com", false);
+        assert_eq!(
+            rows[0].actions,
+            [
+                Action::new("open", "Open"),
+                Action::new("copy-link", "Copy link"),
+            ]
+        );
+        assert_eq!(rows[1].actions[0], Action::new("open", "Search"));
+        assert!(rows.iter().all(|row| row.action.is_none()));
+
+        let output = Output::default();
+        run_with(
+            WebSearch::new(&Value::Null, |_: &str| panic!("copy must not open")),
+            Cursor::new(
+                br#"{"type":"init"}
+{"type":"activate","key":"https://example.com","action":"copy-link"}
+"#,
+            ),
+            output.clone(),
+        );
+        let bytes = output.0.lock().unwrap();
+        let messages: Vec<Value> = str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                r#"{"type":"copy","text":"https://example.com","sensitive":false}"#,
+                r#"{"type":"done","effect":"hide"}"#,
+            ]
+            .map(|message| message.parse::<Value>().unwrap())
         );
     }
 }

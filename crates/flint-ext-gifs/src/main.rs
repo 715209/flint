@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Shortcut, Value, open_url, run};
 use serde_json::{Value as JsonValue, json};
 use url::Url;
 
@@ -21,6 +21,10 @@ const DOWNLOAD_THREADS: usize = 4;
 const MAX_CACHE_BYTES: u64 = 200 * 1024 * 1024;
 const CHANGE_INTERVAL: Duration = Duration::from_millis(100);
 const TRENDING_KEY: &str = "@trending";
+const SEARCH: &str = "search";
+const COPY_LINK: &str = "copy-link";
+const COPY_GIF: &str = "copy-gif";
+const OPEN: &str = "open";
 
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
@@ -248,7 +252,7 @@ impl GifEntry {
     fn item(&self) -> Item {
         let mut item = Item::new(format!("gif:{}", self.slug), self.title.clone())
             .kind("GIFs")
-            .action("Copy link");
+            .add_action(Action::new(COPY_LINK, "Copy link"));
         if let Some(path) = &self.icon_path {
             item = item.icon(path.to_string_lossy().into_owned());
         }
@@ -256,9 +260,10 @@ impl GifEntry {
             item = item.preview(path.to_string_lossy().into_owned());
         }
         if self.files.copy_gif().is_some() {
-            item = item.alt_action("Copy GIF");
+            item =
+                item.add_action(Action::new(COPY_GIF, "Copy GIF").shortcut(Shortcut::ShiftEnter));
         }
-        item
+        item.add_action(Action::new(OPEN, "Open in browser"))
     }
 }
 
@@ -358,7 +363,7 @@ impl Extension for Gifs {
                     format!("Search KLIPY for “{term}”"),
                 )
                 .kind("GIFs")
-                .action("Search")
+                .add_action(Action::new(SEARCH, "Search"))
                 .score(200.0),
             ];
         }
@@ -445,7 +450,12 @@ impl Extension for Gifs {
         state.generation = state.generation.wrapping_add(1);
     }
 
-    fn activate(&mut self, key: &str) -> Effect {
+    // Status rows list no actions, so Enter on them arrives here.
+    fn activate(&mut self, _key: &str) -> Effect {
+        Effect::Stay
+    }
+
+    fn run_action(&mut self, key: &str, action: &str) -> Effect {
         if let Some(query) = key.strip_prefix("search:") {
             self.state
                 .lock()
@@ -467,6 +477,22 @@ impl Extension for Gifs {
         let Some(entry) = entry else {
             return Effect::Stay;
         };
+        match action {
+            COPY_LINK => self.copy_link(entry),
+            COPY_GIF => self.copy_gif(entry),
+            OPEN => {
+                if let Some(url) = entry.files.share_link().map(str::to_owned) {
+                    thread::spawn(move || open_url(&url));
+                }
+                Effect::Hide
+            }
+            _ => Effect::Stay,
+        }
+    }
+}
+
+impl Gifs {
+    fn copy_link(&self, entry: GifEntry) -> Effect {
         let Some(url) = entry.files.share_link().map(str::to_owned) else {
             return Effect::Stay;
         };
@@ -483,21 +509,7 @@ impl Extension for Gifs {
         Effect::Hide
     }
 
-    fn activate_alt(&mut self, key: &str) -> Effect {
-        let Some(slug) = key.strip_prefix("gif:") else {
-            return Effect::Stay;
-        };
-        let entry = self
-            .state
-            .lock()
-            .expect("KLIPY state lock poisoned")
-            .current_results
-            .iter()
-            .find(|entry| entry.slug == slug)
-            .cloned();
-        let Some(entry) = entry else {
-            return Effect::Stay;
-        };
+    fn copy_gif(&self, entry: GifEntry) -> Effect {
         let Some((url, size, ext)) = entry.files.copy_gif() else {
             return Effect::Stay;
         };
@@ -543,9 +555,7 @@ impl Extension for Gifs {
         }
         Effect::Hide
     }
-}
 
-impl Gifs {
     fn current_query(&self) -> String {
         self.state
             .lock()
@@ -1446,6 +1456,37 @@ mod tests {
         assert_eq!(state.current_key.as_deref(), Some("search:new query"));
         assert!(state.request_pending);
         assert_eq!(state.current_results[0].slug, "previous");
+    }
+
+    #[test]
+    fn gif_rows_list_copy_and_open_actions_and_keep_enter_effects() {
+        let full: JsonValue = serde_json::from_str(FULL_FIXTURE).unwrap();
+        let entries = parse_response(&full, Path::new("/missing/cache")).unwrap();
+        let item = entries[0].item();
+        assert_eq!(
+            item.actions,
+            [
+                Action::new("copy-link", "Copy link"),
+                Action::new("copy-gif", "Copy GIF").shortcut(Shortcut::ShiftEnter),
+                Action::new("open", "Open in browser"),
+            ]
+        );
+        assert!(item.action.is_none() && item.alt_action.is_none());
+
+        let mut gifs = Gifs::default();
+        gifs.state.lock().unwrap().current_results = entries;
+        assert_eq!(gifs.run_action(&item.key, "copy-link"), Effect::Hide);
+        assert_eq!(gifs.run_action(&item.key, "unknown"), Effect::Stay);
+        assert_eq!(gifs.run_action("gif:gone", "copy-link"), Effect::Stay);
+        assert_eq!(gifs.activate("rate-limit"), Effect::Stay);
+
+        let search = &gifs.query("gif cat", false)[0];
+        assert_eq!(search.actions, [Action::new("search", "Search")]);
+        assert_eq!(gifs.run_action(&search.key, "search"), Effect::Enter);
+        assert_eq!(
+            gifs.state.lock().unwrap().remembered_query.as_deref(),
+            Some("cat")
+        );
     }
 
     #[test]

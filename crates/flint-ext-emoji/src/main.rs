@@ -1,6 +1,10 @@
 use std::borrow::Cow;
 
-use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
+
+const COPY: &str = "copy";
+const COPY_NAME: &str = "copy-name";
+const COPY_CODE_POINT: &str = "copy-code-point";
 
 const SYMBOLS: &[(&str, &str)] = &[
     ("✓", "check mark"),
@@ -208,7 +212,9 @@ impl Extension for Emoji {
                     entry.character,
                     format!("{} {}", entry.character, entry.name.to_lowercase()),
                 )
-                .action("Copy");
+                .add_action(Action::new(COPY, "Copy"))
+                .add_action(Action::new(COPY_NAME, "Copy name"))
+                .add_action(Action::new(COPY_CODE_POINT, "Copy code point"));
                 if mode {
                     item
                 } else {
@@ -218,12 +224,30 @@ impl Extension for Emoji {
             .collect()
     }
 
-    fn activate(&mut self, key: &str) -> Effect {
+    fn run_action(&mut self, key: &str, action: &str) -> Effect {
+        let text = match action {
+            COPY => key.to_owned(),
+            COPY_NAME => {
+                let Some(entry) = self.catalog.iter().find(|entry| entry.character == key) else {
+                    return Effect::Stay;
+                };
+                entry.name.to_lowercase()
+            }
+            COPY_CODE_POINT => code_points(key),
+            _ => return Effect::Stay,
+        };
         if let Some(handle) = &self.handle {
-            handle.copy(key, false);
+            handle.copy(&text, false);
         }
         Effect::Hide
     }
+}
+
+fn code_points(text: &str) -> String {
+    text.chars()
+        .map(|c| format!("U+{:04X}", c as u32))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn main() {
@@ -242,7 +266,15 @@ mod tests {
         let mut ext = Emoji::new();
         let rows = ext.query("FACE grin", true);
         assert_eq!(rows[0].title, "😀 grinning face");
-        assert_eq!(rows[0].action.as_deref(), Some("Copy"));
+        assert_eq!(
+            rows[0].actions,
+            [
+                Action::new("copy", "Copy"),
+                Action::new("copy-name", "Copy name"),
+                Action::new("copy-code-point", "Copy code point"),
+            ]
+        );
+        assert!(rows[0].action.is_none());
         assert!(ext.query("rinn face", true).is_empty());
         assert!(ext.query("grin nonexistent", true).is_empty());
     }
@@ -356,10 +388,14 @@ mod tests {
     }
 
     #[test]
-    fn activation_copies_character_and_hides() {
+    fn actions_copy_character_name_or_code_points_and_hide() {
         let input = Cursor::new(concat!(
             "{\"type\":\"init\",\"settings\":{}}\n",
-            "{\"type\":\"activate\",\"key\":\"🔥\"}\n",
+            "{\"type\":\"activate\",\"key\":\"🔥\",\"action\":\"copy\"}\n",
+            "{\"type\":\"activate\",\"key\":\"🔥\",\"action\":\"copy-name\"}\n",
+            "{\"type\":\"activate\",\"key\":\"❤️‍🔥\",\"action\":\"copy-code-point\"}\n",
+            "{\"type\":\"activate\",\"key\":\"not in the catalog\",\"action\":\"copy-name\"}\n",
+            "{\"type\":\"activate\",\"key\":\"🔥\",\"action\":\"unknown\"}\n",
         ));
         let output = Output::default();
         run_with(Emoji::new(), input, output.clone());
@@ -369,11 +405,24 @@ mod tests {
             .lines()
             .map(|line| line.parse().unwrap())
             .collect();
+        let message = |text: String| text.parse::<Value>().unwrap();
+        let copy = |text| {
+            message(format!(
+                r#"{{"type":"copy","text":"{text}","sensitive":false}}"#
+            ))
+        };
+        let done = |effect| message(format!(r#"{{"type":"done","effect":"{effect}"}}"#));
         assert_eq!(
             messages,
             [
-                r#"{"type":"copy","text":"🔥","sensitive":false}"#.parse::<Value>().unwrap(),
-                r#"{"type":"done","effect":"hide"}"#.parse::<Value>().unwrap(),
+                copy("🔥"),
+                done("hide"),
+                copy("fire"),
+                done("hide"),
+                copy("U+2764 U+FE0F U+200D U+1F525"),
+                done("hide"),
+                done("stay"),
+                done("stay"),
             ]
         );
     }
