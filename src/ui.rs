@@ -24,6 +24,7 @@ use crate::compositor::{self, Compositor, WindowInfo};
 use crate::config::Config;
 use crate::history::History;
 use crate::ipc;
+use crate::providers::dmenu::{self, Dmenu};
 use crate::providers::{self, Context, Effect, Icon, Notify, Provider};
 use crate::results::{self, Row, Target};
 use crate::screenshot::{self, Kind};
@@ -80,7 +81,7 @@ pub fn run() -> Result<(), iced_layershell::Error> {
 #[to_layer_message(multi)]
 #[derive(Debug, Clone)]
 enum Message {
-    Ipc(ipc::Command),
+    Ipc(ipc::Event),
     ProvidersChanged,
     Indexed(Arc<AppIndex>),
     Query(String),
@@ -108,6 +109,7 @@ struct Flint {
     compositor: Option<Arc<dyn Compositor>>,
     search_icon: svg::Handle,
     _notify: Notify,
+    dmenu: Dmenu,
     providers: Vec<Box<dyn Provider>>,
     mode: Option<usize>,
 
@@ -134,7 +136,8 @@ impl Flint {
     fn boot() -> (Self, Task<Message>) {
         let config = Config::load();
         let notify = Notify::new();
-        let providers = providers::all(notify.clone());
+        let dmenu = Dmenu::default();
+        let providers = providers::all(notify.clone(), dmenu.clone());
         let state = Self {
             palette: Palette::new(&config),
             index: Arc::default(),
@@ -144,6 +147,7 @@ impl Flint {
                 include_bytes!("../assets/icons/search.svg").as_slice(),
             ),
             _notify: notify,
+            dmenu,
             providers,
             mode: None,
             window: None,
@@ -205,13 +209,27 @@ impl Flint {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Ipc(command) => match (command, self.window) {
-                (ipc::Command::Quit, _) => iced::exit(),
+            Message::Ipc(ipc::Event::Dmenu(session)) => {
+                if self.selector.is_some() {
+                    let _ = session.reply.send(None);
+                    return Task::none();
+                }
+                self.dmenu.open(session);
+                self.show_command(Some(dmenu::NAME), false)
+            }
+            Message::Ipc(ipc::Event::Command(command)) => match (command, self.window) {
+                (ipc::Command::Quit, _) => {
+                    self.dmenu.cancel();
+                    iced::exit()
+                }
                 (ipc::Command::Screenshot(kind), _) => self.screenshot(kind),
                 // The selector owns the screen until it is answered.
                 _ if self.selector.is_some() => Task::none(),
-                (ipc::Command::Show(mode), _) => self.show_command(mode.as_deref()),
-                (ipc::Command::Toggle, None) => self.show(),
+                (ipc::Command::Show(mode), _) => {
+                    let reset = self.dmenu.cancel();
+                    self.show_command(mode.as_deref(), reset)
+                }
+                (ipc::Command::Toggle, None) => self.show(None),
                 (ipc::Command::Hide | ipc::Command::Toggle, Some(_)) => self.hide(),
                 _ => Task::none(),
             },
@@ -239,7 +257,11 @@ impl Flint {
             }
             Message::LeaveMode => {
                 let just_emptied = std::mem::take(&mut self.just_emptied);
-                if !just_emptied && self.mode.is_some() && self.query.is_empty() {
+                if !just_emptied
+                    && self.mode.is_some()
+                    && self.query.is_empty()
+                    && !self.dmenu.is_pending()
+                {
                     self.mode = None;
                     self.query.clear();
                     self.selected = 0;
@@ -269,6 +291,7 @@ impl Flint {
             Message::WindowOpened => operation::focus(INPUT_ID),
             Message::WindowClosed(id) => {
                 if self.window == Some(id) {
+                    self.dmenu.cancel();
                     self.window = None;
                 }
                 if self.selector.as_ref().is_some_and(|(s, _)| *s == id) {
@@ -327,7 +350,7 @@ impl Flint {
         }
     }
 
-    fn show(&mut self) -> Task<Message> {
+    fn show(&mut self, mode: Option<usize>) -> Task<Message> {
         self.config = Config::load();
         self.palette = Palette::new(&self.config);
         self.windows = self
@@ -337,7 +360,7 @@ impl Flint {
             .unwrap_or_default();
         self.query.clear();
         self.just_emptied = false;
-        self.mode = None;
+        self.mode = mode;
         self.selected = 0;
         self.scroll = 0;
         self.slide = None;
@@ -363,7 +386,7 @@ impl Flint {
         open
     }
 
-    fn show_command(&mut self, name: Option<&str>) -> Task<Message> {
+    fn show_command(&mut self, name: Option<&str>, reset: bool) -> Task<Message> {
         let mode = name.and_then(|name| {
             self.providers
                 .iter()
@@ -375,7 +398,7 @@ impl Flint {
             eprintln!("flint: unknown mode {name:?}; showing normal results");
         }
         if self.window.is_some() {
-            if name.is_some() {
+            if name.is_some() || reset {
                 self.mode = mode;
                 self.query.clear();
                 self.just_emptied = false;
@@ -387,15 +410,11 @@ impl Flint {
             }
             return Task::none();
         }
-        let task = self.show();
-        if name.is_some() {
-            self.mode = mode;
-            self.refresh();
-        }
-        task
+        self.show(mode)
     }
 
     fn hide(&mut self) -> Task<Message> {
+        self.dmenu.cancel();
         let Some(id) = self.window.take() else {
             return Task::none();
         };
@@ -476,7 +495,15 @@ impl Flint {
 
     fn activate(&mut self) -> Task<Message> {
         let Some(target) = self.rows.get(self.selected).map(|row| row.target.clone()) else {
-            return Task::none();
+            let cx = Context {
+                config: &self.config,
+                compositor: self.compositor.as_ref(),
+            };
+            let effect = self
+                .mode
+                .and_then(|index| self.providers.get_mut(index))
+                .and_then(|provider| provider.activate_empty(&self.query, &cx));
+            return effect.map_or_else(Task::none, |effect| self.apply_effect(effect));
         };
         match target {
             Target::App(i) => {
@@ -714,10 +741,16 @@ impl Flint {
             .into()
         };
 
-        let action = self
-            .rows
-            .get(self.selected)
-            .map_or("Open", |row| row.action);
+        let action = self.rows.get(self.selected).map_or_else(
+            || {
+                if self.dmenu.is_pending() {
+                    "Select"
+                } else {
+                    "Open"
+                }
+            },
+            |row| row.action,
+        );
         let footer = container(
             row![
                 Space::new().width(Length::Fill),
@@ -934,7 +967,7 @@ fn deliver(shot: Arc<Shot>, copy: bool, save: bool, config: Config) {
 }
 
 /// Commands arriving on the control socket.
-fn ipc_commands() -> impl iced::futures::Stream<Item = ipc::Command> {
+fn ipc_commands() -> impl iced::futures::Stream<Item = ipc::Event> {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
     match ipc::bind() {
         Ok(listener) => {
