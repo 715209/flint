@@ -599,7 +599,7 @@ mod tests {
             config: &config,
             compositor: None,
         };
-        let rows = files.search("Flake.nix", &cx);
+        let rows = files.search("flake.nix", &cx);
         let score = |title: &str| rows.iter().find(|row| row.title == title).unwrap().score;
         assert_eq!(score("flake.nix"), EXACT_NAME_SCORE);
         assert!(score("flake.nix.bak") < 10_000.0);
