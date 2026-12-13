@@ -1,0 +1,532 @@
+//! Helpers for writing persistent Flint extensions.
+//!
+//! Query handlers should return quickly from cached state. Slow work belongs
+//! on the extension's own threads; after updating shared state, call
+//! [`Handle::changed`] so Flint asks for the current query again.
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+use serde::Serialize;
+use serde_json::json;
+
+pub use serde_json::Value;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Item {
+    pub key: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub confirm: bool,
+}
+
+impl Item {
+    pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    pub fn action(mut self, action: impl Into<String>) -> Self {
+        self.action = Some(action.into());
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn score(mut self, score: f32) -> Self {
+        self.score = Some(score);
+        self
+    }
+
+    pub fn confirm(mut self) -> Self {
+        self.confirm = true;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Hide,
+    Stay,
+    Enter,
+}
+
+#[derive(Clone)]
+pub struct Handle {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+}
+
+impl Handle {
+    pub fn changed(&self) {
+        self.send(json!({"type": "changed"}));
+    }
+
+    pub fn copy(&self, text: &str, sensitive: bool) {
+        self.send(json!({
+            "type": "copy",
+            "text": text,
+            "sensitive": sensitive,
+        }));
+    }
+
+    fn send(&self, message: Value) {
+        let mut writer = match self.writer.lock() {
+            Ok(writer) => writer,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Err(error) = serde_json::to_writer(&mut *writer, &message) {
+            eprintln!("flint-extension: cannot write protocol output: {error}");
+            return;
+        }
+        if let Err(error) = writer.write_all(b"\n").and_then(|()| writer.flush()) {
+            eprintln!("flint-extension: cannot write protocol output: {error}");
+        }
+    }
+}
+
+pub trait Extension: Send + 'static {
+    fn init(&mut self, _settings: &Value, _handle: Handle) {}
+    fn query(&mut self, query: &str, mode: bool) -> Vec<Item>;
+    fn activate(&mut self, _key: &str) -> Effect {
+        Effect::Hide
+    }
+    fn shown(&mut self) {}
+}
+
+pub fn run<E: Extension>(ext: E) {
+    run_with(ext, BufReader::new(io::stdin()), io::stdout());
+}
+
+pub fn run_with<E: Extension>(
+    ext: E,
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+) {
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || read_messages(input, sender));
+    let handle = Handle {
+        writer: Arc::new(Mutex::new(Box::new(output))),
+    };
+    let mut ext = ext;
+
+    while let Ok(message) = receiver.recv() {
+        if matches!(message, Message::Query { .. }) {
+            let mut batch = vec![message];
+            batch.extend(receiver.try_iter());
+            let latest_query = batch
+                .iter()
+                .rposition(|message| matches!(message, Message::Query { .. }))
+                .expect("query batch contains a query");
+            for (index, message) in batch.into_iter().enumerate() {
+                if matches!(message, Message::Query { .. }) && index != latest_query {
+                    continue;
+                }
+                dispatch(&mut ext, &handle, message);
+            }
+        } else {
+            dispatch(&mut ext, &handle, message);
+        }
+    }
+
+    let _ = reader.join();
+}
+
+enum Message {
+    Init(Value),
+    Query { id: u64, query: String, mode: bool },
+    Activate(String),
+    Shown,
+}
+
+fn read_messages(mut input: impl BufRead, sender: mpsc::Sender<Message>) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(message) = parse_message(&line)
+                    && sender.send(message).is_err()
+                {
+                    break;
+                }
+            }
+            Err(error) => {
+                eprintln!("flint-extension: cannot read protocol input: {error}");
+                break;
+            }
+        }
+    }
+}
+
+fn parse_message(line: &str) -> Option<Message> {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("flint-extension: invalid input: {error}");
+            return None;
+        }
+    };
+    let Some(kind) = value.get("type").and_then(Value::as_str) else {
+        eprintln!("flint-extension: message has no string type");
+        return None;
+    };
+    match kind {
+        "init" => Some(Message::Init(
+            value.get("settings").cloned().unwrap_or_else(|| json!({})),
+        )),
+        "query" => {
+            let Some(id) = value.get("id").and_then(Value::as_u64) else {
+                eprintln!("flint-extension: query has no unsigned integer id");
+                return None;
+            };
+            let query = value
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let mode = value.get("mode").and_then(Value::as_bool).unwrap_or(false);
+            Some(Message::Query { id, query, mode })
+        }
+        "activate" => Some(Message::Activate(
+            value
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        )),
+        "shown" => Some(Message::Shown),
+        _ => {
+            eprintln!("flint-extension: unknown message type {kind}");
+            None
+        }
+    }
+}
+
+fn dispatch<E: Extension>(ext: &mut E, handle: &Handle, message: Message) {
+    match message {
+        Message::Init(settings) => ext.init(&settings, handle.clone()),
+        Message::Query { id, query, mode } => {
+            let items = ext.query(&query, mode);
+            handle.send(json!({
+                "type": "results",
+                "id": id,
+                "items": items,
+            }));
+        }
+        Message::Activate(key) => {
+            let effect = match ext.activate(&key) {
+                Effect::Hide => "hide",
+                Effect::Stay => "stay",
+                Effect::Enter => "enter",
+            };
+            handle.send(json!({"type": "done", "effect": effect}));
+        }
+        Message::Shown => ext.shown(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read};
+    use std::sync::{Condvar, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn output(writer: &SharedWriter) -> Vec<Value> {
+        String::from_utf8(writer.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct EventExtension {
+        events: Arc<Mutex<Vec<String>>>,
+        eof: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl Extension for EventExtension {
+        fn init(&mut self, settings: &Value, _handle: Handle) {
+            if let Some(eof) = &self.eof {
+                let (lock, condition) = &**eof;
+                let guard = lock.lock().unwrap();
+                let _guard = condition.wait_while(guard, |eof| !*eof).unwrap();
+            }
+            self.events.lock().unwrap().push(format!(
+                "init:{}",
+                settings["target"].as_str().unwrap_or("")
+            ));
+        }
+
+        fn query(&mut self, query: &str, mode: bool) -> Vec<Item> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("query:{query}:{mode}"));
+            vec![Item::new(query, query)]
+        }
+
+        fn activate(&mut self, key: &str) -> Effect {
+            self.events.lock().unwrap().push(format!("activate:{key}"));
+            match key {
+                "stay" => Effect::Stay,
+                "enter" => Effect::Enter,
+                _ => Effect::Hide,
+            }
+        }
+
+        fn shown(&mut self) {
+            self.events.lock().unwrap().push("shown".into());
+        }
+    }
+
+    struct EofReader {
+        input: Cursor<Vec<u8>>,
+        eof: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Read for EofReader {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let read = self.input.read(bytes)?;
+            if read == 0 {
+                self.signal_eof();
+            }
+            Ok(read)
+        }
+    }
+
+    impl BufRead for EofReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let signal = self.eof.clone();
+            let bytes = self.input.fill_buf()?;
+            if bytes.is_empty() {
+                let (lock, condition) = &*signal;
+                *lock.lock().unwrap() = true;
+                condition.notify_all();
+            }
+            Ok(bytes)
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.input.consume(amount);
+        }
+    }
+
+    impl EofReader {
+        fn signal_eof(&self) {
+            let (lock, condition) = &*self.eof;
+            *lock.lock().unwrap() = true;
+            condition.notify_all();
+        }
+    }
+
+    fn input(contents: &str) -> Cursor<Vec<u8>> {
+        Cursor::new(contents.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn init_precedes_query_and_query_serializes_results() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = SharedWriter::default();
+        run_with(
+            EventExtension {
+                events: events.clone(),
+                eof: None,
+            },
+            input(
+                "{\"type\":\"init\",\"settings\":{\"target\":\"en\"}}\n\
+                 {\"type\":\"query\",\"id\":7,\"query\":\"hello\",\"mode\":false}\n",
+            ),
+            writer.clone(),
+        );
+
+        assert_eq!(*events.lock().unwrap(), ["init:en", "query:hello:false"]);
+        let messages = output(&writer);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "results");
+        assert_eq!(messages[0]["id"], 7);
+        assert_eq!(messages[0]["items"][0]["key"], "hello");
+    }
+
+    #[test]
+    fn queries_in_a_queued_batch_keep_only_the_latest_and_preserve_other_events() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let eof = Arc::new((Mutex::new(false), Condvar::new()));
+        let writer = SharedWriter::default();
+        let reader = EofReader {
+            input: input(
+                "{\"type\":\"init\"}\n\
+                 {\"type\":\"query\",\"id\":1,\"query\":\"old\",\"mode\":false}\n\
+                 {\"type\":\"activate\",\"key\":\"stay\"}\n\
+                 {\"type\":\"query\",\"id\":2,\"query\":\"new\",\"mode\":true}\n\
+                 {\"type\":\"shown\"}\n",
+            ),
+            eof: eof.clone(),
+        };
+        run_with(
+            EventExtension {
+                events: events.clone(),
+                eof: Some(eof),
+            },
+            reader,
+            writer.clone(),
+        );
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["init:", "activate:stay", "query:new:true", "shown"]
+        );
+        let messages = output(&writer);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["type"], "done");
+        assert_eq!(messages[0]["effect"], "stay");
+        assert_eq!(messages[1]["type"], "results");
+        assert_eq!(messages[1]["id"], 2);
+    }
+
+    #[test]
+    fn activation_effects_are_always_returned() {
+        let writer = SharedWriter::default();
+        run_with(
+            EventExtension {
+                events: Arc::new(Mutex::new(Vec::new())),
+                eof: None,
+            },
+            input(
+                "{\"type\":\"activate\",\"key\":\"hide\"}\n\
+                 {\"type\":\"activate\",\"key\":\"stay\"}\n\
+                 {\"type\":\"activate\",\"key\":\"enter\"}\n",
+            ),
+            writer.clone(),
+        );
+
+        let messages = output(&writer);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message["effect"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["hide", "stay", "enter"]
+        );
+    }
+
+    struct HandleExtension;
+
+    impl Extension for HandleExtension {
+        fn query(&mut self, _query: &str, _mode: bool) -> Vec<Item> {
+            Vec::new()
+        }
+
+        fn init(&mut self, _settings: &Value, handle: Handle) {
+            handle.changed();
+            handle.copy("text", true);
+        }
+    }
+
+    #[test]
+    fn handle_writes_changed_and_copy_messages() {
+        let writer = SharedWriter::default();
+        run_with(
+            HandleExtension,
+            input("{\"type\":\"init\"}\n"),
+            writer.clone(),
+        );
+
+        let messages = output(&writer);
+        assert_eq!(messages[0]["type"], "changed");
+        assert_eq!(messages[1]["type"], "copy");
+        assert_eq!(messages[1]["text"], "text");
+        assert_eq!(messages[1]["sensitive"], true);
+    }
+
+    #[test]
+    fn invalid_unknown_and_missing_id_messages_are_ignored() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = SharedWriter::default();
+        run_with(
+            EventExtension {
+                events: events.clone(),
+                eof: None,
+            },
+            input(
+                "not json\n\
+                 {\"type\":\"unknown\"}\n\
+                 {\"type\":\"query\",\"query\":\"missing-id\"}\n\
+                 {\"type\":\"query\",\"id\":3,\"query\":\"valid\",\"mode\":false}\n",
+            ),
+            writer.clone(),
+        );
+
+        assert_eq!(*events.lock().unwrap(), ["query:valid:false"]);
+        let messages = output(&writer);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["id"], 3);
+    }
+
+    struct BrokenWriter;
+
+    impl Write for BrokenWriter {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+    }
+
+    #[test]
+    fn broken_output_does_not_panic() {
+        run_with(
+            EventExtension {
+                events: Arc::new(Mutex::new(Vec::new())),
+                eof: None,
+            },
+            input("{\"type\":\"activate\",\"key\":\"hide\"}\n"),
+            BrokenWriter,
+        );
+    }
+}

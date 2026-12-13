@@ -67,6 +67,7 @@ The table under `[extensions.<name>]` is handed to the extension in `init`.
 Newline-delimited JSON on the program's stdin (from flint) and stdout (to flint), one object
 per line, UTF-8. Anything on stderr goes to flint's log. Unknown fields and unknown message
 types must be ignored by both sides.
+Extensions must exit when stdin closes.
 
 ### flint → extension
 
@@ -134,10 +135,55 @@ Only `key` and `title` are required.
   around 100 to 200. Inside a mode, rows keep the order they were sent in.
 - `confirm`: the first Enter only asks for a second one.
 
+## Rust helper
+
+Rust extension code lives in `crates/flint-ext-<name>/`, with a binary named
+`flint-ext-<name>`. Its manifest lives in `extensions/<name>/manifest.toml` and invokes
+that binary:
+
+```toml
+name = "bluetooth"
+title = "Bluetooth"
+exec = ["flint-ext-bluetooth"]
+search = true
+mode = true
+```
+
+Workspace membership uses `crates/*`, so an extension branch adds its crate directory and
+manifest directory without editing the workspace list. A minimal Rust extension is:
+
+```rust
+use flint_extension::{Effect, Extension, Handle, Item, Value, run};
+
+struct Hello(Option<Handle>);
+
+impl Extension for Hello {
+    fn init(&mut self, _settings: &Value, handle: Handle) {
+        self.0 = Some(handle);
+    }
+
+    fn query(&mut self, query: &str, _mode: bool) -> Vec<Item> {
+        vec![Item::new("hello", format!("Hello, {query}"))]
+    }
+
+    fn activate(&mut self, _key: &str) -> Effect {
+        Effect::Hide
+    }
+}
+
+fn main() {
+    run(Hello(None));
+}
+```
+
+`query` should return quickly from cached state. Run slow work on the extension's own threads,
+then call `Handle::changed()` after updating that state.
+
 ## Python helper
 
 The bundled `extensions/lib/flint_extension.py` is a standard-library-only helper for
-Python extensions. Subclass `Extension`, override the handlers you need, and call `run()`:
+Python extensions. Python extensions require `python3` to be installed. Subclass `Extension`,
+override the handlers you need, and call `run()`:
 
 ```python
 from flint_extension import Extension
