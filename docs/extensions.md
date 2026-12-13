@@ -67,6 +67,7 @@ The table under `[extensions.<name>]` is handed to the extension in `init`.
 Newline-delimited JSON on the program's stdin (from flint) and stdout (to flint), one object
 per line, UTF-8. Anything on stderr goes to flint's log. Unknown fields and unknown message
 types must be ignored by both sides.
+Extensions must exit when stdin closes.
 
 ### flint → extension
 

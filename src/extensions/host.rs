@@ -298,6 +298,15 @@ fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
+    unsafe {
+        command.pre_exec(|| {
+            #[cfg(target_os = "linux")]
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     if let Some(path) = python_path(bundled_dir.as_deref()) {
         command.env("PYTHONPATH", path);
     }
