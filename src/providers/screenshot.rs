@@ -27,6 +27,8 @@ impl Provider for Screenshots {
                     icon: Icon::Symbol(svg::Handle::from_memory(
                         include_bytes!("../../assets/icons/region.svg").as_slice(),
                     )),
+                    preview: None,
+                    alt_action: None,
                     score: matched.score as f32,
                 })
             })

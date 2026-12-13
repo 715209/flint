@@ -5,6 +5,7 @@ use crate::compositor::WindowInfo;
 use crate::history::History;
 use crate::providers::{Context, Icon, Item, Provider};
 use crate::search::Matcher;
+use std::path::PathBuf;
 
 /// Upper bound on ranked results kept per query; the list scrolls within these.
 const MAX_RESULTS: usize = 50;
@@ -30,6 +31,8 @@ pub struct Row {
     pub kind: &'static str,
     pub action: &'static str,
     pub icon: Icon,
+    pub preview: Option<PathBuf>,
+    pub alt_action: Option<&'static str>,
 }
 
 pub fn rank(
@@ -110,6 +113,8 @@ pub fn rank(
                         .by_app_id(&window.app_id)
                         .and_then(|a| a.icon.clone())
                         .map_or(Icon::None, Icon::Image),
+                    preview: None,
+                    alt_action: None,
                 },
             ));
         }
@@ -145,6 +150,8 @@ fn provider_row(provider: usize, item: Item) -> Row {
         kind: item.kind,
         action: item.action,
         icon: item.icon,
+        preview: item.preview,
+        alt_action: item.alt_action,
     }
 }
 
@@ -178,6 +185,8 @@ fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
         kind: "Application",
         action: "Open",
         icon: app.icon.clone().map_or(Icon::None, Icon::Image),
+        preview: None,
+        alt_action: None,
     }
 }
 

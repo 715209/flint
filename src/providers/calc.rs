@@ -61,6 +61,8 @@ impl Provider for Calculator {
             icon: Icon::Symbol(svg::Handle::from_memory(
                 include_bytes!("../../assets/icons/calc.svg").as_slice(),
             )),
+            preview: None,
+            alt_action: None,
             score: f32::MAX,
         }]
     }

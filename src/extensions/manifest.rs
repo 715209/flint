@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::config::ExtensionsConfig;
+use crate::providers::Layout;
 
 #[derive(Debug, Clone)]
 pub struct Manifest {
@@ -14,6 +15,8 @@ pub struct Manifest {
     pub exec: Option<Vec<String>>,
     pub search: bool,
     pub mode: bool,
+    pub layout: Layout,
+    pub placeholder: Option<String>,
     pub commands: Vec<Command>,
     pub settings: serde_json::Value,
 }
@@ -36,6 +39,10 @@ struct RawManifest {
     search: bool,
     #[serde(default)]
     mode: bool,
+    #[serde(default)]
+    layout: Layout,
+    #[serde(default)]
+    placeholder: Option<String>,
     #[serde(default, rename = "command")]
     commands: Vec<RawCommand>,
 }
@@ -187,6 +194,8 @@ fn parse(path: &Path, text: &str) -> Result<Manifest, String> {
         exec: raw.exec,
         search: raw.search,
         mode: raw.mode,
+        layout: raw.layout,
+        placeholder: raw.placeholder,
         commands,
         settings: serde_json::json!({}),
     })
@@ -287,6 +296,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_grid_layout_and_placeholder_with_list_defaults() {
+        let path = PathBuf::from("/tmp/manifest.toml");
+        let parsed = parse(
+            &path,
+            "name = \"gifs\"\ntitle = \"GIFs\"\nlayout = \"grid\"\nplaceholder = \"Search KLIPY\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.layout, Layout::Grid);
+        assert_eq!(parsed.placeholder.as_deref(), Some("Search KLIPY"));
+
+        let parsed = parse(&path, &manifest("list", "List")).unwrap();
+        assert_eq!(parsed.layout, Layout::List);
+        assert_eq!(parsed.placeholder, None);
     }
 
     #[test]

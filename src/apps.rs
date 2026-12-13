@@ -649,7 +649,7 @@ fn resolve_icon(icon: &str, themes: &[String]) -> Option<PathBuf> {
     })
 }
 
-/// Decodes a PNG or SVG file into an `ICON_PX` square RGBA image.
+/// Decodes a raster image or SVG file into an `ICON_PX` square RGBA image.
 fn load_icon(path: &Path) -> Option<image::Handle> {
     let data = std::fs::read(path).ok()?;
     let is_svg = path

@@ -112,6 +112,8 @@ impl ExtensionProvider {
             kind: "Command",
             action: "Run",
             icon: self.icons.get(command.icon.as_deref()),
+            preview: None,
+            alt_action: None,
             score: matched.score as f32,
         })
     }
@@ -143,6 +145,8 @@ impl ExtensionProvider {
             kind: intern(item.kind.unwrap_or_else(|| self.manifest.title.to_owned())),
             action: intern(item.action.unwrap_or_else(|| "Open".into())),
             icon: self.icons.get(item.icon.as_deref()),
+            preview: item.preview.map(PathBuf::from),
+            alt_action: item.alt_action.map(intern),
             score,
         })
     }
@@ -172,6 +176,8 @@ impl ExtensionProvider {
             kind: "Extension",
             action: "Open",
             icon: Icon::None,
+            preview: None,
+            alt_action: None,
             score: matched.score as f32,
         })
     }
@@ -221,7 +227,7 @@ impl ExtensionProvider {
         }
     }
 
-    fn activate_item(&mut self, key: &str) -> Effect {
+    fn activate_item(&mut self, key: &str, alt: bool) -> Effect {
         let Some(item_key) = Self::item_key_value(key) else {
             self.armed = None;
             return Effect::Hide;
@@ -235,10 +241,17 @@ impl ExtensionProvider {
             self.armed = None;
             return Effect::Hide;
         };
+        if alt && item.alt_action.is_none() {
+            return Effect::Stay;
+        }
         if self.confirmed(key, item.confirm) {
             return Effect::Stay;
         }
-        match self.host.as_mut().and_then(|host| host.activate(item_key)) {
+        match self
+            .host
+            .as_mut()
+            .and_then(|host| host.activate(item_key, alt))
+        {
             Some(effect) => {
                 let effect = self.map_effect(&effect);
                 if matches!(effect, Effect::Stay) {
@@ -302,6 +315,8 @@ impl Provider for ExtensionProvider {
         self.manifest.mode.then_some(Mode {
             name: self.manifest.name,
             label: self.manifest.title.into(),
+            layout: self.manifest.layout,
+            placeholder: self.manifest.placeholder.as_deref().map(Into::into),
         })
     }
 
@@ -337,7 +352,14 @@ impl Provider for ExtensionProvider {
             };
             return self.activate_command(index, &command);
         }
-        self.activate_item(key)
+        self.activate_item(key, false)
+    }
+
+    fn activate_alt(&mut self, key: &str, _cx: &Context<'_>) -> Effect {
+        if Self::item_key_value(key).is_none() {
+            return Effect::Stay;
+        }
+        self.activate_item(key, true)
     }
 
     fn shown(&mut self) {
@@ -392,6 +414,8 @@ mod tests {
             exec: None,
             search: false,
             mode: true,
+            layout: crate::providers::Layout::List,
+            placeholder: None,
             commands,
             settings: serde_json::json!({}),
         }
@@ -529,6 +553,8 @@ mod tests {
                     kind: None,
                     action: None,
                     icon: None,
+                    preview: None,
+                    alt_action: None,
                     score: None,
                     confirm: false,
                 },
@@ -552,6 +578,8 @@ mod tests {
                         kind: None,
                         action: None,
                         icon: None,
+                        preview: None,
+                        alt_action: None,
                         score: None,
                         confirm: false,
                     },
@@ -573,6 +601,8 @@ mod tests {
                         kind: None,
                         action: None,
                         icon: None,
+                        preview: None,
+                        alt_action: None,
                         score: Some(100.0),
                         confirm: false,
                     },
@@ -606,6 +636,8 @@ mod tests {
             exec: Some(vec!["python3".into(), "main.py".into()]),
             search: true,
             mode: true,
+            layout: crate::providers::Layout::List,
+            placeholder: None,
             commands: Vec::new(),
             settings: serde_json::json!({}),
         };

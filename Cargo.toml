@@ -16,7 +16,7 @@ dirs = "7.0.0"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "thread-pool", "advanced", "wayland"] }
 iced_layershell = "0.19"
 libc = "0.2"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 niri-ipc = "26.4"
 nucleo-matcher = "0.3.1"
 resvg = "0.45"

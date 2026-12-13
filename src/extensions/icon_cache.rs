@@ -45,6 +45,7 @@ impl IconCache {
         if let Some(icon) = loaded {
             return icon.map_or(Icon::None, Icon::Image);
         }
+        self.resolve(Some(name));
         Icon::None
     }
 
@@ -70,18 +71,34 @@ impl IconCache {
         }
         drop(requested);
 
-        let icon = apps::load_extension_icon(name, &self.config);
-        self.shared
-            .icons
-            .lock()
-            .expect("extension icon cache lock poisoned")
-            .insert(name.to_owned(), icon.clone());
-        self.shared
-            .requested
-            .lock()
-            .expect("extension icon request lock poisoned")
-            .remove(name);
-        self.notify.changed();
-        icon
+        let requested_name = name.to_owned();
+        let worker_name = requested_name.clone();
+        let shared = self.shared.clone();
+        let config = self.config.clone();
+        let notify = self.notify.clone();
+        let thread = std::thread::Builder::new()
+            .name("flint-extension-icon".into())
+            .spawn(move || {
+                let icon = apps::load_extension_icon(&worker_name, &config);
+                shared
+                    .icons
+                    .lock()
+                    .expect("extension icon cache lock poisoned")
+                    .insert(worker_name.clone(), icon);
+                shared
+                    .requested
+                    .lock()
+                    .expect("extension icon request lock poisoned")
+                    .remove(&worker_name);
+                notify.changed();
+            });
+        if thread.is_err() {
+            self.shared
+                .requested
+                .lock()
+                .expect("extension icon request lock poisoned")
+                .remove(&requested_name);
+        }
+        None
     }
 }

@@ -30,7 +30,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
 use crate::config::Config;
 use crate::search::Matcher;
 
-use super::{Context, Effect, Icon, Item, Mode, Notify, Provider};
+use super::{Context, Effect, Icon, Item, Layout, Mode, Notify, Provider};
 
 const PASSWORD_MANAGER_HINT: &str = "x-kde-passwordManagerHint";
 const MIME_PNG: &str = "image/png";
@@ -398,6 +398,8 @@ impl Provider for ClipboardHistory {
             kind: "Command",
             action: "Open",
             icon: Icon::Symbol(self.icon.clone()),
+            preview: None,
+            alt_action: None,
             score: matched.score as f32,
         }]
     }
@@ -406,6 +408,8 @@ impl Provider for ClipboardHistory {
         self.enabled.load(Ordering::Relaxed).then_some(Mode {
             name: "clipboard",
             label: "Clipboard".into(),
+            layout: Layout::List,
+            placeholder: None,
         })
     }
 
@@ -462,6 +466,8 @@ impl Provider for ClipboardHistory {
                     kind: "",
                     action: "Copy",
                     icon,
+                    preview: None,
+                    alt_action: None,
                     score: 0.0,
                 })
             })

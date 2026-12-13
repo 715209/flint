@@ -26,6 +26,10 @@ pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub confirm: bool,
@@ -57,6 +61,16 @@ impl Item {
 
     pub fn icon(mut self, icon: impl Into<String>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn preview(mut self, preview: impl Into<String>) -> Self {
+        self.preview = Some(preview.into());
+        self
+    }
+
+    pub fn alt_action(mut self, alt_action: impl Into<String>) -> Self {
+        self.alt_action = Some(alt_action.into());
         self
     }
 
@@ -96,6 +110,14 @@ impl Handle {
         }));
     }
 
+    pub fn copy_file(&self, path: &str, mime: &str) {
+        self.send(json!({
+            "type": "copy",
+            "path": path,
+            "mime": mime,
+        }));
+    }
+
     fn send(&self, message: Value) {
         let mut writer = match self.writer.lock() {
             Ok(writer) => writer,
@@ -116,6 +138,9 @@ pub trait Extension: Send + 'static {
     fn query(&mut self, query: &str, mode: bool) -> Vec<Item>;
     fn activate(&mut self, _key: &str) -> Effect {
         Effect::Hide
+    }
+    fn activate_alt(&mut self, _key: &str) -> Effect {
+        Effect::Stay
     }
     fn shown(&mut self) {}
 }
@@ -161,7 +186,7 @@ pub fn run_with<E: Extension>(
 enum Message {
     Init(Value),
     Query { id: u64, query: String, mode: bool },
-    Activate(String),
+    Activate { key: String, alt: bool },
     Shown,
 }
 
@@ -215,13 +240,14 @@ fn parse_message(line: &str) -> Option<Message> {
             let mode = value.get("mode").and_then(Value::as_bool).unwrap_or(false);
             Some(Message::Query { id, query, mode })
         }
-        "activate" => Some(Message::Activate(
-            value
+        "activate" => Some(Message::Activate {
+            key: value
                 .get("key")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-        )),
+            alt: value.get("alt").and_then(Value::as_bool).unwrap_or(false),
+        }),
         "shown" => Some(Message::Shown),
         _ => {
             eprintln!("flint-extension: unknown message type {kind}");
@@ -241,8 +267,12 @@ fn dispatch<E: Extension>(ext: &mut E, handle: &Handle, message: Message) {
                 "items": items,
             }));
         }
-        Message::Activate(key) => {
-            let effect = match ext.activate(&key) {
+        Message::Activate { key, alt } => {
+            let effect = match if alt {
+                ext.activate_alt(&key)
+            } else {
+                ext.activate(&key)
+            } {
                 Effect::Hide => "hide",
                 Effect::Stay => "stay",
                 Effect::Enter => "enter",
@@ -316,6 +346,14 @@ mod tests {
                 "enter" => Effect::Enter,
                 _ => Effect::Hide,
             }
+        }
+
+        fn activate_alt(&mut self, key: &str) -> Effect {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("activate-alt:{key}"));
+            Effect::Stay
         }
 
         fn shown(&mut self) {
@@ -453,6 +491,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn alternate_activation_dispatches_and_returns_done() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = SharedWriter::default();
+        run_with(
+            EventExtension {
+                events: events.clone(),
+                eof: None,
+            },
+            input("{\"type\":\"activate\",\"key\":\"copy\",\"alt\":true}\n"),
+            writer.clone(),
+        );
+
+        assert_eq!(*events.lock().unwrap(), ["activate-alt:copy"]);
+        assert_eq!(output(&writer), [json!({"type":"done","effect":"stay"})]);
+    }
+
     struct HandleExtension;
 
     impl Extension for HandleExtension {
@@ -463,6 +518,7 @@ mod tests {
         fn init(&mut self, _settings: &Value, handle: Handle) {
             handle.changed();
             handle.copy("text", true);
+            handle.copy_file("/tmp/preview.gif", "image/gif");
         }
     }
 
@@ -480,6 +536,8 @@ mod tests {
         assert_eq!(messages[1]["type"], "copy");
         assert_eq!(messages[1]["text"], "text");
         assert_eq!(messages[1]["sensitive"], true);
+        assert_eq!(messages[2]["path"], "/tmp/preview.gif");
+        assert_eq!(messages[2]["mime"], "image/gif");
     }
 
     #[test]
