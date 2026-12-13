@@ -1,0 +1,9 @@
+[package]
+name = "flint-ext-websearch"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+flint-extension = { path = "../flint-extension" }
+percent-encoding = { version = "2.3", default-features = false }
+url = { version = "2.5", default-features = false }

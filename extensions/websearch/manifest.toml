@@ -1,0 +1,4 @@
+name = "websearch"
+title = "Web Search"
+exec = ["flint-ext-websearch"]
+search = true
