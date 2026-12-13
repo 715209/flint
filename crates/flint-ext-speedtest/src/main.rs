@@ -170,25 +170,19 @@ impl State {
             Status::MeasuringPing => item
                 .detail("Measuring ping…")
                 .add_action(Action::new(CANCEL, "Cancel")),
-            Status::MeasuringDownload(result) => item
-                .detail(format!("{} · measuring download…", result.summary()))
+            Status::MeasuringDownload(_) => item
+                .detail("Measuring download…")
                 .add_action(Action::new(CANCEL, "Cancel")),
-            Status::MeasuringUpload(result) => item
-                .detail(format!("{} · measuring upload…", result.summary()))
+            Status::MeasuringUpload(_) => item
+                .detail("Measuring upload…")
                 .add_action(Action::new(CANCEL, "Cancel")),
-            Status::Done(result) => item
-                .detail(result.summary())
-                .add_action(Action::new(COPY, "Copy Results"))
+            Status::Done(_) => item
+                .detail("Done")
+                .add_action(Action::new("default", "Run Again"))
+                .add_action(Action::new(COPY, "Copy Results")),
+            Status::Failed(error, _) => item
+                .detail(error.clone())
                 .add_action(Action::new("default", "Run Again")),
-            Status::Failed(error, result) => {
-                let detail = if result.summary().is_empty() {
-                    error.clone()
-                } else {
-                    format!("{} · {error}", result.summary())
-                };
-                item.detail(detail)
-                    .add_action(Action::new("default", "Run Again"))
-            }
         }
     }
 }
@@ -236,9 +230,21 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
         let stop = stop.clone();
         joins.push(thread::spawn(move || {
             let mut chunk = UPLOAD_CHUNK_MIN;
+            let mut sent = 0u64;
             loop {
-                if cancelled(&stop) || start.elapsed() >= UPLOAD_WINDOW {
+                let elapsed = start.elapsed();
+                if cancelled(&stop) || elapsed >= UPLOAD_WINDOW {
                     break;
+                }
+                // Size the next chunk to what this connection can still finish inside
+                // the window, so the result is not held up by a late full-size POST.
+                if sent > 0 {
+                    let rate = sent as f64 / elapsed.as_secs_f64();
+                    let left = (UPLOAD_WINDOW - elapsed).as_secs_f64();
+                    chunk = chunk.min((rate * left) as usize);
+                    if chunk < UPLOAD_CHUNK_MIN {
+                        break;
+                    }
                 }
                 let payload = vec![0u8; chunk];
                 match TRANSFERS
@@ -246,6 +252,7 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
                     .send(&payload[..])
                 {
                     Ok(_) => {
+                        sent += payload.len() as u64;
                         moved.fetch_add(payload.len() as u64, Ordering::Relaxed);
                         chunk = (chunk * 2).min(UPLOAD_CHUNK_MAX);
                     }
