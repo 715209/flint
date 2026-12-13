@@ -8,7 +8,8 @@ use crate::config::Config;
 use crate::grid::grid_metrics;
 use crate::providers::{Icon, Notify};
 
-const GRID_CACHE_CAPACITY: usize = 48;
+// Above the 50-item page maximum, so one page of results never evicts itself.
+const GRID_CACHE_CAPACITY: usize = 64;
 
 #[derive(Clone)]
 pub struct IconCache {
@@ -221,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_thumbnail_cache_is_lru_bounded_to_48_entries() {
+    fn grid_thumbnail_cache_is_lru_bounded() {
         let mut icons = VecDeque::new();
         for index in 0..GRID_CACHE_CAPACITY {
             insert_grid_icon(&mut icons, key(index), None);
