@@ -1549,7 +1549,9 @@ impl Flint {
                 ]
                 .spacing(6),
             )
-            .width(TILE_WIDTH)
+            // Narrower when the card cannot fit every tile at full width.
+            .width(Length::Fill)
+            .max_width(TILE_WIDTH)
             .height(TILE_HEIGHT)
             .padding(CARD_PADDING)
             .style(move |_| container::Style {
