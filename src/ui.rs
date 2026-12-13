@@ -1047,7 +1047,7 @@ impl Flint {
         let Some(aim) = &self.aim else {
             return Task::none();
         };
-        let action = aim.action;
+        let (action, supplier) = (aim.action, aim.supplier);
         let (Some(target), Some(row)) = (
             self.choices()
                 .get(aim.selected)
@@ -1067,6 +1067,9 @@ impl Flint {
                         self.history.record(&app.id);
                         self.usage.record(&row_id, &self.query);
                         self.usage.choose(&row_id, action);
+                        if let Some(provider) = supplier.and_then(|i| self.providers.get_mut(i)) {
+                            provider.chose(&target);
+                        }
                     }
                     Err(e) => eprintln!("flint: failed to launch {}: {e}", app.id),
                 }

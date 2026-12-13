@@ -218,6 +218,9 @@ pub trait Provider: Send {
         None
     }
 
+    /// One of this provider's `choices` was used as the target of another row.
+    fn chose(&mut self, _key: &str) {}
+
     /// Runs `action` on a row with the picked [`Choice::key`]. Must not block.
     fn activate_on(&mut self, key: &str, action: &str, _target: &str, cx: &Context) -> Effect {
         self.activate(key, action, cx)

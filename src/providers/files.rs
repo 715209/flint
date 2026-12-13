@@ -396,6 +396,10 @@ impl Provider for Files {
         openers(&apps::current(), key, Path::new(key).is_dir())
     }
 
+    fn chose(&mut self, key: &str) {
+        self.history.record(key);
+    }
+
     fn activate_on(&mut self, key: &str, action: &str, target: &str, cx: &Context) -> Effect {
         if action != OPEN_WITH {
             return self.activate(key, action, cx);
