@@ -20,3 +20,4 @@ wayland-client = "0.31"
 memmap2 = "0.9"
 wl-clipboard-rs = "0.9.5"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+fend-core = "1.5.9"

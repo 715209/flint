@@ -74,6 +74,12 @@ Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
 
 Files are saved as PNG in `screenshot_dir`. Capture uses `wlr-screencopy`.
 
+### Calculator
+
+Type a math expression, percentage, base conversion, or unit conversion directly in the main
+search (e.g. `1920*1.5+84`, `5 ft to cm`, `0xff to decimal`, `20% of 150`). The answer appears
+pinned at the top; press Enter to copy the plain result to the clipboard.
+
 ## Configuration
 
 flint reads `~/.config/flint/config.toml` each time it is shown. See
