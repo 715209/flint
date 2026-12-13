@@ -262,7 +262,8 @@ impl State {
                     .icon(device.icon),
             )
             .child(
-                Item::new(child_key(FORGET, path), forget)
+                // The title stays put while the action asks again, so a filter keeps the row.
+                Item::new(child_key(FORGET, path), "Forget device")
                     .detail(if armed {
                         detail.as_str()
                     } else {
@@ -510,7 +511,8 @@ mod tests {
 
         assert!(matches!(state.forget(MAX, Instant::now()), Forget::Armed));
         let forget = &row(&state, MAX).children[1];
-        assert_eq!(forget.title, "Confirm forget");
+        assert_eq!(forget.title, "Forget device");
+        assert_eq!(labels(forget), [(FORGET, "Confirm forget")]);
         assert_eq!(forget.detail, "Choose Forget again to remove this device");
     }
 
