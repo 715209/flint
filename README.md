@@ -74,6 +74,19 @@ Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
 
 Files are saved as PNG in `screenshot_dir`. Capture uses `wlr-screencopy`.
 
+### Clipboard history
+
+Type `clipboard` in the launcher and open **Clipboard history**, or run `flint show clipboard`
+to open the clipboard mode directly.
+
+- Watches the Wayland clipboard via `ext-data-control-v1` (falling back to
+  `zwlr_data_control_manager_v1`) and records recent text, links, hex colors, and PNG images.
+- Entries tagged with `x-kde-passwordManagerHint` (password managers and sensitive copies) are
+  skipped and never stored.
+- Press Enter on an entry to copy it back to the clipboard.
+- Stored under `$XDG_DATA_HOME/flint/clipboard/` (mode `0700`, files `0600`). Configure
+  `[clipboard]` (`enabled`, `max_entries`) in `config.toml`.
+
 ## Configuration
 
 flint reads `~/.config/flint/config.toml` each time it is shown. See

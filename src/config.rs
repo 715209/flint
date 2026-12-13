@@ -27,6 +27,24 @@ pub struct Config {
     pub icon_theme: Option<String>,
     /// Where screenshots are saved; defaults to `Screenshots` in the pictures folder.
     pub screenshot_dir: Option<String>,
+    /// Clipboard history settings.
+    pub clipboard: ClipboardConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClipboardConfig {
+    pub enabled: bool,
+    pub max_entries: usize,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: 100,
+        }
+    }
 }
 
 impl Default for Config {
@@ -40,6 +58,7 @@ impl Default for Config {
             terminal: None,
             icon_theme: None,
             screenshot_dir: None,
+            clipboard: ClipboardConfig::default(),
         }
     }
 }

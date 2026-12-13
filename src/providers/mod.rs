@@ -10,6 +10,7 @@ use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::screenshot::Kind;
 
+pub(crate) mod clipboard_history;
 pub(crate) mod screenshot;
 
 static RECEIVER: Mutex<Option<UnboundedReceiver<()>>> = Mutex::new(None);
@@ -114,8 +115,10 @@ pub trait Provider: Send {
 
 /// Every provider, in registration order. New providers add one line here.
 pub fn all(notify: Notify) -> Vec<Box<dyn Provider>> {
-    let _ = &notify;
-    vec![Box::new(screenshot::Screenshots)]
+    vec![
+        Box::new(screenshot::Screenshots),
+        Box::new(clipboard_history::ClipboardHistory::new(notify)),
+    ]
 }
 
 pub fn rank_mode(

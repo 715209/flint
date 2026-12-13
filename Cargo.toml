@@ -19,4 +19,5 @@ freedesktop-icons = "0.4.0"
 wayland-client = "0.31"
 memmap2 = "0.9"
 wl-clipboard-rs = "0.9.5"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
