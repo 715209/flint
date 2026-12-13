@@ -1,17 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::apps;
 use crate::providers::{
-    Action, Context, Effect, Icon, Item, Layout, Mode, Notify, Provider, Shortcut,
+    Action, Choice, Context, Effect, Icon, Item, Layout, Mode, Notify, Provider, Shortcut,
 };
 #[cfg(test)]
 use crate::search::Match;
 use crate::search::Matcher;
 
-use super::host::{Activation, Host, ProcessAction, ProcessItem, Snapshot};
+use super::host::{Activation, Done, Host, ProcessAction, ProcessItem, Snapshot};
 use super::icon_cache::IconCache;
 use super::manifest::{Command, Manifest};
 
@@ -30,6 +30,9 @@ pub struct ExtensionProvider {
     armed: Option<(String, Instant)>,
     last_query: Option<String>,
     last_sent: Option<(String, bool, u64)>,
+    text_actions: Vec<Action>,
+    /// What each text action was last aimed at, shown when the extension answers late.
+    text_targets: HashMap<String, Vec<Choice>>,
 }
 
 impl ExtensionProvider {
@@ -57,7 +60,19 @@ impl ExtensionProvider {
             });
         }
         let host = Host::new(&manifest, notify.clone(), icons.clone(), bundled_dir);
+        let text_actions = manifest
+            .text_actions
+            .iter()
+            .map(|action| Action {
+                id: intern(action.id.clone()),
+                label: intern(action.label.clone()),
+                shortcut: None,
+                target: action.target.clone().map(intern),
+            })
+            .collect();
         Self {
+            text_actions,
+            text_targets: HashMap::new(),
             manifest,
             host,
             icons,
@@ -267,8 +282,8 @@ impl ExtensionProvider {
             .as_mut()
             .and_then(|host| host.activate(item_key, activation))
         {
-            Some(effect) => {
-                let effect = self.map_effect(&effect);
+            Some(done) => {
+                let effect = self.map_effect(done);
                 if matches!(effect, Effect::Stay) {
                     self.last_sent = None;
                 }
@@ -278,10 +293,11 @@ impl ExtensionProvider {
         }
     }
 
-    fn map_effect(&self, effect: &str) -> Effect {
-        match effect {
-            "stay" => Effect::Stay,
-            "enter" => Effect::Enter(self.manifest.name),
+    fn map_effect(&self, done: Done) -> Effect {
+        match (done.effect.as_deref(), done.query) {
+            (Some("stay"), _) => Effect::Stay,
+            (Some("enter"), _) => Effect::Enter(self.manifest.name),
+            (Some("query"), Some(query)) => Effect::Query(query),
             _ => Effect::Hide,
         }
     }
@@ -374,6 +390,49 @@ impl Provider for ExtensionProvider {
         self.activate_item(key, action)
     }
 
+    fn text_actions(&self) -> Vec<Action> {
+        self.text_actions.clone()
+    }
+
+    fn text_targets(&mut self, action: &str, text: &str, _cx: &Context<'_>) -> Vec<Choice> {
+        let answer = self
+            .host
+            .as_mut()
+            .and_then(|host| host.text_targets(action, text));
+        if let Some(targets) = answer {
+            let choices = targets
+                .into_iter()
+                .map(|target| Choice {
+                    key: target.key,
+                    title: target.title,
+                    detail: target.detail,
+                })
+                .collect();
+            self.text_targets.insert(action.to_owned(), choices);
+        }
+        self.text_targets.get(action).cloned().unwrap_or_default()
+    }
+
+    fn act_on_text(
+        &mut self,
+        action: &str,
+        text: &str,
+        target: Option<&str>,
+        _cx: &Context<'_>,
+    ) -> Effect {
+        if !self.text_actions.iter().any(|listed| listed.id == action) {
+            return Effect::Stay;
+        }
+        match self
+            .host
+            .as_mut()
+            .and_then(|host| host.text_action(action, text, target))
+        {
+            Some(done) => self.map_effect(done),
+            None => Effect::Hide,
+        }
+    }
+
     fn shown(&mut self) {
         self.armed = None;
         self.last_query = None;
@@ -464,6 +523,7 @@ mod tests {
             layout: crate::providers::Layout::List,
             placeholder: None,
             commands,
+            text_actions: Vec::new(),
             settings: serde_json::json!({}),
         }
     }
@@ -746,6 +806,7 @@ mod tests {
             layout: crate::providers::Layout::List,
             placeholder: None,
             commands: Vec::new(),
+            text_actions: Vec::new(),
             settings: serde_json::json!({}),
         };
         let bundled_dir = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions"));

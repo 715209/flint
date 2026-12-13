@@ -30,6 +30,8 @@ pub enum Target {
         provider: usize,
         key: String,
     },
+    /// What was typed, as a subject of its own.
+    Text(String),
 }
 
 #[derive(Clone)]
@@ -174,8 +176,14 @@ pub fn rank(
             }
         })
     });
-    scored.truncate(MAX_RESULTS);
-    scored.into_iter().map(|(_, row)| row).collect()
+    let mut rows: Vec<Row> = scored.into_iter().map(|(_, row)| row).collect();
+    if !query.is_empty() {
+        // Always last: one Up from the top, and never above something that matched.
+        rows.truncate(MAX_RESULTS - 1);
+        rows.push(crate::text::row(query, providers, usage));
+    }
+    rows.truncate(MAX_RESULTS);
+    rows
 }
 
 pub(crate) fn provider_row(provider: usize, name: &str, item: Item, usage: &Usage) -> Row {
@@ -268,8 +276,8 @@ mod tests {
         let mut providers = vec![Box::new(Screenshots) as Box<dyn Provider>];
         assert!(rank("", &index, &[], &history, &usage, &mut providers, &cx).is_empty());
         let rows = rank("shot", &index, &[], &history, &usage, &mut providers, &cx);
-        assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|r| r.kind == "Command"));
+        assert_eq!(rows.len(), 4);
+        assert!(rows[..3].iter().all(|r| r.kind == "Command"));
         let rows = rank(
             "shot reg",
             &index,
@@ -372,6 +380,31 @@ mod tests {
         assert_eq!(row.actions[2].target, Some("File"));
         let row = app_row(0, &index, Vec::new(), &usage, false);
         assert_eq!(row.actions.len(), 2);
+    }
+
+    #[test]
+    fn typed_text_is_always_the_last_row() {
+        let (index, history) = (AppIndex::default(), History::default());
+        let usage = Usage::default();
+        let config = Config::default();
+        let cx = Context {
+            config: &config,
+            compositor: None,
+        };
+        let mut providers = vec![Box::new(Screenshots) as Box<dyn Provider>];
+        let mut rank = |query| rank(query, &index, &[], &history, &usage, &mut providers, &cx);
+        assert!(rank("  ").is_empty());
+
+        let rows = rank(" nothing matches this ");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "Text");
+        assert_eq!(rows[0].title, "nothing matches this");
+        assert!(matches!(&rows[0].target, Target::Text(text) if text == "nothing matches this"));
+
+        let rows = rank("shot");
+        assert!(rows.len() > 1);
+        assert_eq!(rows.iter().filter(|row| row.kind == "Text").count(), 1);
+        assert_eq!(rows.last().unwrap().kind, "Text");
     }
 
     #[test]

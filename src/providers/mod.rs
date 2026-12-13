@@ -219,6 +219,29 @@ pub trait Provider: Send {
         self.activate(key, action, cx)
     }
 
+    /// What this provider can do with any text the user typed, offered on the Text row.
+    /// Called on every keystroke: must not block.
+    fn text_actions(&self) -> Vec<Action> {
+        Vec::new()
+    }
+
+    /// What a text action with an [`Action::target`] can be aimed at for `text`.
+    fn text_targets(&mut self, _action: &str, _text: &str, _cx: &Context) -> Vec<Choice> {
+        Vec::new()
+    }
+
+    /// Runs one of `text_actions` on `text`, with the picked [`Choice::key`] when the
+    /// action takes a target. Must not block.
+    fn act_on_text(
+        &mut self,
+        _action: &str,
+        _text: &str,
+        _target: Option<&str>,
+        _cx: &Context,
+    ) -> Effect {
+        Effect::Stay
+    }
+
     /// Handles Enter when there is no row to activate.
     fn activate_empty(&mut self, _query: &str, _cx: &Context) -> Option<Effect> {
         None

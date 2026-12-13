@@ -130,11 +130,38 @@ impl Item {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Something a text action can be aimed at. Flint hands `key` back to
+/// [`Extension::run_on_text`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Target {
+    pub key: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+impl Target {
+    pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            detail: String::new(),
+        }
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Hide,
     Stay,
     Enter,
+    /// Replaces what is typed in the launcher and keeps it open.
+    Query(String),
 }
 
 #[derive(Clone)]
@@ -189,6 +216,16 @@ pub trait Extension: Send + 'static {
     }
     /// Runs one of an item's `actions`, by its id.
     fn run_action(&mut self, _key: &str, _action: &str) -> Effect {
+        Effect::Stay
+    }
+    /// What a `[[text_action]]` with a `target` can be aimed at for `text`. Answer from
+    /// cached state.
+    fn text_targets(&mut self, _action: &str, _text: &str) -> Vec<Target> {
+        Vec::new()
+    }
+    /// Runs a `[[text_action]]` from the manifest on what the user typed, with the key of
+    /// the picked target when the action takes one.
+    fn run_on_text(&mut self, _action: &str, _text: &str, _target: Option<&str>) -> Effect {
         Effect::Stay
     }
     fn shown(&mut self) {}
@@ -258,6 +295,16 @@ enum Message {
         alt: bool,
         action: Option<String>,
     },
+    TextTargets {
+        id: u64,
+        action: String,
+        text: String,
+    },
+    TextAction {
+        action: String,
+        text: String,
+        target: Option<String>,
+    },
     Shown,
 }
 
@@ -294,6 +341,13 @@ fn parse_message(line: &str) -> Option<Message> {
         eprintln!("flint-extension: message has no string type");
         return None;
     };
+    let text = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     match kind {
         "init" => Some(Message::Init(
             value.get("settings").cloned().unwrap_or_else(|| json!({})),
@@ -323,6 +377,19 @@ fn parse_message(line: &str) -> Option<Message> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         }),
+        "text_targets" => Some(Message::TextTargets {
+            id: value.get("id").and_then(Value::as_u64).unwrap_or_default(),
+            action: text("action"),
+            text: text("text"),
+        }),
+        "text_action" => Some(Message::TextAction {
+            action: text("action"),
+            text: text("text"),
+            target: value
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }),
         "shown" => Some(Message::Shown),
         _ => {
             eprintln!("flint-extension: unknown message type {kind}");
@@ -348,14 +415,34 @@ fn dispatch<E: Extension>(ext: &mut E, handle: &Handle, message: Message) {
                 Some(action) => ext.run_action(&key, action),
                 None => ext.activate(&key),
             };
-            let effect = match effect {
-                Effect::Hide => "hide",
-                Effect::Stay => "stay",
-                Effect::Enter => "enter",
-            };
-            handle.send(json!({"type": "done", "effect": effect}));
+            handle.send(done(effect));
+        }
+        Message::TextTargets { id, action, text } => {
+            let items = ext.text_targets(&action, &text);
+            handle.send(json!({
+                "type": "targets",
+                "id": id,
+                "items": items,
+            }));
+        }
+        Message::TextAction {
+            action,
+            text,
+            target,
+        } => {
+            let effect = ext.run_on_text(&action, &text, target.as_deref());
+            handle.send(done(effect));
         }
         Message::Shown => ext.shown(),
+    }
+}
+
+fn done(effect: Effect) -> Value {
+    match effect {
+        Effect::Hide => json!({"type": "done", "effect": "hide"}),
+        Effect::Stay => json!({"type": "done", "effect": "stay"}),
+        Effect::Enter => json!({"type": "done", "effect": "enter"}),
+        Effect::Query(query) => json!({"type": "done", "effect": "query", "query": query}),
     }
 }
 
@@ -620,6 +707,70 @@ mod tests {
                 {"id": "copy-link", "label": "Copy link"},
                 {"id": "copy-file", "label": "Copy GIF", "shortcut": "shift+enter"},
             ])
+        );
+    }
+
+    struct TextExtension;
+
+    impl Extension for TextExtension {
+        fn query(&mut self, _query: &str, _mode: bool) -> Vec<Item> {
+            Vec::new()
+        }
+
+        fn text_targets(&mut self, action: &str, text: &str) -> Vec<Target> {
+            vec![Target::new("nl", format!("{action} {text}")).detail("Dutch")]
+        }
+
+        fn run_on_text(&mut self, action: &str, text: &str, target: Option<&str>) -> Effect {
+            match target {
+                Some(target) => Effect::Query(format!("{action}:{target} {text}")),
+                None => Effect::Hide,
+            }
+        }
+    }
+
+    #[test]
+    fn text_actions_list_targets_and_run_with_and_without_one() {
+        let writer = SharedWriter::default();
+        run_with(
+            TextExtension,
+            input(
+                "{\"type\":\"text_targets\",\"id\":4,\"action\":\"tr\",\"text\":\"hi\"}\n\
+                 {\"type\":\"text_action\",\"action\":\"tr\",\"text\":\"hi\",\"target\":\"nl\"}\n\
+                 {\"type\":\"text_action\",\"action\":\"tr\",\"text\":\"hi\"}\n",
+            ),
+            writer.clone(),
+        );
+
+        assert_eq!(
+            output(&writer),
+            [
+                json!({"type":"targets","id":4,"items":[
+                    {"key":"nl","title":"tr hi","detail":"Dutch"}
+                ]}),
+                json!({"type":"done","effect":"query","query":"tr:nl hi"}),
+                json!({"type":"done","effect":"hide"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn extensions_without_text_actions_answer_with_nothing_to_aim_at() {
+        let writer = SharedWriter::default();
+        run_with(
+            HandleExtension,
+            input(
+                "{\"type\":\"text_targets\",\"id\":1,\"action\":\"x\",\"text\":\"hi\"}\n\
+                 {\"type\":\"text_action\",\"action\":\"x\",\"text\":\"hi\"}\n",
+            ),
+            writer.clone(),
+        );
+        assert_eq!(
+            output(&writer),
+            [
+                json!({"type":"targets","id":1,"items":[]}),
+                json!({"type":"done","effect":"stay"}),
+            ]
         );
     }
 

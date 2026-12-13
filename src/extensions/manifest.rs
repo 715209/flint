@@ -18,6 +18,7 @@ pub struct Manifest {
     pub layout: Layout,
     pub placeholder: Option<String>,
     pub commands: Vec<Command>,
+    pub text_actions: Vec<TextAction>,
     pub settings: serde_json::Value,
 }
 
@@ -28,6 +29,15 @@ pub struct Command {
     pub run: Vec<String>,
     pub confirm: bool,
     pub icon: Option<String>,
+}
+
+/// Something the extension can do with whatever the user typed.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TextAction {
+    pub id: String,
+    pub label: String,
+    /// What the action needs picked first, named as the empty target tile shows it.
+    pub target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +55,8 @@ struct RawManifest {
     placeholder: Option<String>,
     #[serde(default, rename = "command")]
     commands: Vec<RawCommand>,
+    #[serde(default, rename = "text_action")]
+    text_actions: Vec<TextAction>,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +196,20 @@ fn parse(path: &Path, text: &str) -> Result<Manifest, String> {
             icon: command.icon,
         });
     }
+    for (index, action) in raw.text_actions.iter().enumerate() {
+        if action.id.trim().is_empty() || action.label.trim().is_empty() {
+            return Err("text_action needs a non-empty id and label".into());
+        }
+        if raw.text_actions[..index]
+            .iter()
+            .any(|earlier| earlier.id == action.id)
+        {
+            return Err(format!("text_action id {:?} is used twice", action.id));
+        }
+    }
+    if !raw.text_actions.is_empty() && raw.exec.is_none() {
+        return Err("text_action needs exec: the program runs it".into());
+    }
     Ok(Manifest {
         name: Box::leak(raw.name.into_boxed_str()),
         title: Box::leak(raw.title.into_boxed_str()),
@@ -197,6 +223,7 @@ fn parse(path: &Path, text: &str) -> Result<Manifest, String> {
         layout: raw.layout,
         placeholder: raw.placeholder,
         commands,
+        text_actions: raw.text_actions,
         settings: serde_json::json!({}),
     })
 }
@@ -293,6 +320,37 @@ mod tests {
             parse(
                 &path,
                 "name = \"bad-run\"\ntitle = \"Bad Run\"\n[[command]]\ntitle = \"Run\"\nrun = []\n",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_text_actions_with_and_without_a_target() {
+        let path = PathBuf::from("/tmp/manifest.toml");
+        let head = "name = \"t\"\ntitle = \"T\"\n";
+        let exec = "exec = [\"t\"]\n";
+        let search = "[[text_action]]\nid = \"search\"\nlabel = \"Search\"\n";
+        let to = "[[text_action]]\nid = \"to\"\nlabel = \"Translate to…\"\ntarget = \"Language\"\n";
+        let parsed = parse(&path, &format!("{head}{exec}{search}{to}")).unwrap();
+        assert_eq!(parsed.text_actions.len(), 2);
+        assert_eq!(parsed.text_actions[0].id, "search");
+        assert_eq!(parsed.text_actions[0].target, None);
+        assert_eq!(parsed.text_actions[1].target.as_deref(), Some("Language"));
+
+        assert!(
+            parse(&path, &format!("{head}{exec}"))
+                .unwrap()
+                .text_actions
+                .is_empty()
+        );
+        // Nothing would run it.
+        assert!(parse(&path, &format!("{head}{search}")).is_err());
+        assert!(parse(&path, &format!("{head}{exec}{search}{search}")).is_err());
+        assert!(
+            parse(
+                &path,
+                &format!("{head}{exec}[[text_action]]\nid = \"\"\nlabel = \"x\"\n")
             )
             .is_err()
         );

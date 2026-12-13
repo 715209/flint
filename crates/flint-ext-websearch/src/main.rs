@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::thread;
 
-use flint_extension::{Action, Effect, Extension, Handle, Item, Value, open_url, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Target, Value, open_url, run};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::{Host, Url};
 
@@ -43,6 +43,8 @@ const ENGINES: &[(&str, &str, &str)] = &[
 ];
 const OPEN: &str = "open";
 const COPY_LINK: &str = "copy-link";
+const SEARCH: &str = "search";
+const SEARCH_WITH: &str = "search-with";
 const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -177,17 +179,40 @@ impl<Open: FnOnce(&str) + Clone + Send + 'static> Extension for WebSearch<Open> 
             )];
         }
 
-        let mut rows = Vec::new();
-        if let Some(url) = direct_url(query) {
-            rows.push(web_item(url, format!("Open {query}"), "Open").score(10000.0));
+        // Searching for anything else is an action of the text row.
+        direct_url(query)
+            .map(|url| web_item(url, format!("Open {query}"), "Open").score(10000.0))
+            .into_iter()
+            .collect()
+    }
+
+    fn text_targets(&mut self, action: &str, _text: &str) -> Vec<Target> {
+        if action != SEARCH_WITH {
+            return Vec::new();
         }
-        rows.push(search_item(
-            &self.engines[&self.default].1,
-            query,
-            format!("Search the web for “{query}”"),
-            1.0,
-        ));
-        rows
+        let mut engines: Vec<_> = self.engines.iter().collect();
+        engines
+            .sort_by_key(|(keyword, (name, _))| (**keyword != self.default, name.to_lowercase()));
+        engines
+            .into_iter()
+            .map(|(keyword, (name, _))| Target::new(keyword, name).detail(keyword))
+            .collect()
+    }
+
+    fn run_on_text(&mut self, action: &str, text: &str, target: Option<&str>) -> Effect {
+        let keyword = match (action, target) {
+            (SEARCH, _) => self.default.as_str(),
+            (SEARCH_WITH, Some(keyword)) => keyword,
+            _ => return Effect::Stay,
+        };
+        let (Some((_, template)), false) = (self.engines.get(keyword), text.trim().is_empty())
+        else {
+            return Effect::Stay;
+        };
+        let url = search_url(template, text.trim());
+        let open = self.open.clone();
+        thread::spawn(move || open(&url));
+        Effect::Hide
     }
 
     fn run_action(&mut self, key: &str, action: &str) -> Effect {
@@ -216,9 +241,13 @@ fn web_item(url: impl Into<String>, title: String, open_label: &str) -> Item {
         .add_action(Action::new(COPY_LINK, "Copy link"))
 }
 
-fn search_item(template: &str, terms: &str, title: String, score: f32) -> Item {
+fn search_url(template: &str, terms: &str) -> String {
     let query = utf8_percent_encode(terms, QUERY_ENCODE_SET).to_string();
-    web_item(template.replace("{query}", &query), title, "Search").score(score)
+    template.replace("{query}", &query)
+}
+
+fn search_item(template: &str, terms: &str, title: String, score: f32) -> Item {
+    web_item(search_url(template, terms), title, "Search").score(score)
 }
 
 fn main() {
@@ -291,26 +320,47 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_for_unrecognized_or_empty_prefix() {
-        let mut ext = extension("{}");
-        for (query, encoded) in [
-            ("gh", "gh"),
-            ("gh   ", "gh"),
-            ("unknown something", "unknown%20something"),
-        ] {
-            let rows = ext.query(query, false);
-            assert_eq!(
-                rows,
-                [web_item(
-                    format!("https://www.google.com/search?q={encoded}"),
-                    format!("Search the web for “{}”", query.trim()),
-                    "Search",
-                )
-                .score(1.0)]
-            );
+    fn plain_text_gets_no_row_and_is_searched_as_a_text_action() {
+        let (send, recv) = mpsc::channel();
+        let mut ext = WebSearch::new(&Value::Null, move |url: &str| {
+            send.send(url.to_owned()).unwrap()
+        });
+        for query in ["gh", "gh   ", "unknown something", "  "] {
+            assert!(ext.query(query, false).is_empty(), "{query}");
         }
-        assert!(ext.query("  ", false).is_empty());
         assert!(ext.query("g text", true).is_empty());
+
+        let mut opened = |action, text, target| {
+            assert_eq!(ext.run_on_text(action, text, target), Effect::Hide);
+            recv.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+        assert_eq!(
+            opened("search", " unknown something ", None),
+            "https://www.google.com/search?q=unknown%20something"
+        );
+        assert_eq!(
+            opened("search-with", "flint", Some("gh")),
+            "https://github.com/search?q=flint"
+        );
+        for (action, text, target) in [
+            ("search", "  ", None),
+            ("search-with", "flint", None),
+            ("search-with", "flint", Some("nope")),
+            ("other", "flint", None),
+        ] {
+            assert_eq!(ext.run_on_text(action, text, target), Effect::Stay);
+        }
+        assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn engines_are_the_targets_with_the_default_first() {
+        let mut ext = extension(r#"{"default": "ddg"}"#);
+        let targets = ext.text_targets("search-with", "hi");
+        assert_eq!(targets.len(), ENGINES.len());
+        assert_eq!(targets[0], Target::new("ddg", "DuckDuckGo").detail("ddg"));
+        assert_eq!(targets[1].title, "crates.io");
+        assert!(ext.text_targets("search", "hi").is_empty());
     }
 
     #[test]
@@ -327,22 +377,16 @@ mod tests {
         let added = &ext.query("wiki hi", false)[0];
         assert_eq!(added.key, "https://example.org/search?term=hi");
         assert_eq!(added.title, "Search wiki for “hi”");
-        assert_eq!(
-            ext.query("hi", false)[0].key,
-            "https://example.org/search?term=hi"
-        );
+        assert_eq!(ext.text_targets("search-with", "hi")[0].key, "wiki");
     }
 
     #[test]
-    fn direct_domain_keeps_fallback_row() {
+    fn direct_domain_is_the_only_row() {
         let rows = extension("{}").query("example.com", false);
-        assert_eq!(rows.len(), 2);
         assert_eq!(
-            rows[0],
-            web_item("https://example.com", "Open example.com".into(), "Open").score(10000.0)
+            rows,
+            [web_item("https://example.com", "Open example.com".into(), "Open").score(10000.0)]
         );
-        assert_eq!(rows[1].score, Some(1.0));
-        assert_eq!(rows[1].key, "https://www.google.com/search?q=example.com");
     }
 
     #[test]
@@ -399,6 +443,10 @@ mod tests {
         assert!(recv.try_recv().is_err());
     }
 
+    fn ext_search_actions() -> Vec<Action> {
+        extension("{}").query("g hi", false).remove(0).actions
+    }
+
     #[test]
     fn rows_open_first_and_copy_link_copies_without_opening() {
         let rows = extension("{}").query("example.com", false);
@@ -409,7 +457,13 @@ mod tests {
                 Action::new("copy-link", "Copy link"),
             ]
         );
-        assert_eq!(rows[1].actions[0], Action::new("open", "Search"));
+        assert_eq!(
+            ext_search_actions(),
+            [
+                Action::new("open", "Search"),
+                Action::new("copy-link", "Copy link"),
+            ]
+        );
         assert!(rows.iter().all(|row| row.action.is_none()));
 
         let output = Output::default();

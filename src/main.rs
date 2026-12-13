@@ -12,6 +12,7 @@ mod results;
 mod screenshot;
 mod search;
 mod selector;
+mod text;
 mod theme;
 mod ui;
 mod usage;

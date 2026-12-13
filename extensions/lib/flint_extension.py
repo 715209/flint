@@ -22,6 +22,14 @@ class Extension:
     def on_shown(self):
         pass
 
+    def on_text_targets(self, action, text):
+        """Targets for a `[[text_action]]`: dicts with `key`, `title` and optional `detail`."""
+        return []
+
+    def on_text_action(self, action, text, target):
+        """Returns an effect, or `("query", text)` to replace what is typed."""
+        return "stay"
+
     def changed(self):
         self._send({"type": "changed"})
 
@@ -59,6 +67,26 @@ class Extension:
                 self._send({"type": "done", "effect": effect})
             elif kind == "shown":
                 self._call("on_shown")
+            elif kind == "text_targets":
+                items = self._call(
+                    "on_text_targets", message.get("action", ""), message.get("text", "")
+                )
+                if not isinstance(items, list):
+                    items = []
+                self._send({"type": "targets", "id": message.get("id"), "items": items})
+            elif kind == "text_action":
+                effect = self._call(
+                    "on_text_action",
+                    message.get("action", ""),
+                    message.get("text", ""),
+                    message.get("target"),
+                )
+                if isinstance(effect, tuple) and len(effect) == 2 and effect[0] == "query":
+                    self._send({"type": "done", "effect": "query", "query": effect[1]})
+                else:
+                    if effect not in ("hide", "stay", "enter"):
+                        effect = "stay"
+                    self._send({"type": "done", "effect": effect})
 
         with self._query_condition:
             self._running = False
