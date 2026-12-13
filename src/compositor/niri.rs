@@ -8,9 +8,11 @@ use std::thread;
 use std::time::Duration;
 
 use niri_ipc::socket::{SOCKET_PATH_ENV, Socket};
-use niri_ipc::{Action, Event, Reply, Request, Response, Timestamp, Window, Workspace};
+use niri_ipc::{
+    Action, Event, Reply, Request, Response, Timestamp, Window, Workspace, WorkspaceReferenceArg,
+};
 
-use super::{Compositor, WindowInfo};
+use super::{Compositor, WindowInfo, WorkspaceInfo};
 
 const BACKOFF_MIN: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
@@ -61,6 +63,26 @@ impl Compositor for Niri {
         reply.map(drop).map_err(io::Error::other)
     }
 
+    fn workspaces(&self) -> Vec<WorkspaceInfo> {
+        let Ok(mut socket) = Socket::connect_to(&self.socket_path) else {
+            return Vec::new();
+        };
+        match socket.send(Request::Workspaces) {
+            Ok(Ok(Response::Workspaces(workspaces))) => workspace_infos(workspaces),
+            _ => Vec::new(),
+        }
+    }
+
+    fn move_to_workspace(&self, window: u64, workspace: u64) -> io::Result<()> {
+        let mut socket = Socket::connect_to(&self.socket_path)?;
+        let reply = socket.send(Request::Action(Action::MoveWindowToWorkspace {
+            window_id: Some(window),
+            reference: WorkspaceReferenceArg::Id(workspace),
+            focus: true,
+        }))?;
+        reply.map(drop).map_err(io::Error::other)
+    }
+
     fn focused_output(&self) -> Option<String> {
         let mut socket = Socket::connect_to(&self.socket_path).ok()?;
         match socket.send(Request::FocusedOutput) {
@@ -78,6 +100,26 @@ impl Compositor for Niri {
             path: None,
         }))?;
         reply.map(drop).map_err(io::Error::other)
+    }
+}
+
+/// Grouped by output, in the order niri stacks them.
+fn workspace_infos(mut workspaces: Vec<Workspace>) -> Vec<WorkspaceInfo> {
+    workspaces.sort_by(|a, b| (&a.output, a.idx).cmp(&(&b.output, b.idx)));
+    workspaces
+        .into_iter()
+        .map(|ws| WorkspaceInfo {
+            id: ws.id,
+            label: workspace_label(&ws),
+            output: ws.output.unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn workspace_label(ws: &Workspace) -> String {
+    match &ws.name {
+        Some(name) => name.clone(),
+        None => format!("Workspace {}", ws.idx),
     }
 }
 
@@ -232,13 +274,9 @@ impl State {
     }
 
     fn workspace_label(&self, id: Option<u64>) -> String {
-        match id.and_then(|id| self.workspaces.get(&id)) {
-            Some(ws) => match &ws.name {
-                Some(name) => name.clone(),
-                None => format!("Workspace {}", ws.idx),
-            },
-            None => String::new(),
-        }
+        id.and_then(|id| self.workspaces.get(&id))
+            .map(workspace_label)
+            .unwrap_or_default()
     }
 }
 
@@ -431,5 +469,38 @@ mod tests {
             windows: vec![window(2, 10, Some(2)), window(3, 10, Some(3))],
         });
         assert_eq!(ids(&state), [3, 2]);
+    }
+
+    #[test]
+    fn workspaces_are_listed_per_output_in_stacking_order() {
+        let on = |output: &str, mut ws: Workspace| {
+            ws.output = Some(output.into());
+            ws
+        };
+        let infos = workspace_infos(vec![
+            on("DP-2", workspace(4, 1, None)),
+            on("DP-1", workspace(2, 2, Some("chat"))),
+            on("DP-1", workspace(1, 1, None)),
+        ]);
+        assert_eq!(
+            infos,
+            [
+                WorkspaceInfo {
+                    id: 1,
+                    label: "Workspace 1".into(),
+                    output: "DP-1".into(),
+                },
+                WorkspaceInfo {
+                    id: 2,
+                    label: "chat".into(),
+                    output: "DP-1".into(),
+                },
+                WorkspaceInfo {
+                    id: 4,
+                    label: "Workspace 1".into(),
+                    output: "DP-2".into(),
+                },
+            ]
+        );
     }
 }

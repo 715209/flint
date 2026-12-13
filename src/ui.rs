@@ -34,8 +34,10 @@ use crate::grid::{GRID_GAP, GridMetrics, LIST_PADDING, ROW_HEIGHT, grid_metrics}
 use crate::history::History;
 use crate::ipc;
 use crate::providers::dmenu::{self, Dmenu};
-use crate::providers::{self, Action, Context, Effect, Icon, Layout, Notify, Provider, Shortcut};
-use crate::results::{self, Row, Target};
+use crate::providers::{
+    self, Action, Choice, Context, Effect, Icon, Layout, Notify, Provider, Shortcut,
+};
+use crate::results::{self, MOVE_TO_WORKSPACE, Row, Target};
 use crate::screenshot::{self, Kind};
 use crate::search::Matcher;
 use crate::selector::{self, Selector};
@@ -108,8 +110,11 @@ enum Message {
     Move(Movement),
     Select(usize),
     SelectAction(usize),
+    SelectChoice(usize),
     /// Moves the keyboard to this tile.
     Pane(Pane),
+    /// Moves the keyboard one tile on (Tab) or back (Shift+Tab).
+    Step(bool),
     /// Steps back: closes the list, then leaves the action tile, then hides.
     Back,
     /// Runs the selected row's action with this shortcut, or its first action.
@@ -216,6 +221,18 @@ fn preview_ticks(
 enum Pane {
     Subject,
     Action,
+    /// Only while an action waits for its target.
+    Target,
+}
+
+/// An action waiting for its target.
+struct Aim {
+    /// The [`Action::id`] to run once a target is picked.
+    action: &'static str,
+    choices: Vec<Choice>,
+    /// Filter typed into the target tile.
+    query: String,
+    selected: usize,
 }
 
 struct Flint {
@@ -249,6 +266,7 @@ struct Flint {
     /// Filter typed into the action tile.
     action_query: String,
     action_selected: usize,
+    aim: Option<Aim>,
     /// Whether the list under the tiles is showing.
     list_open: bool,
     just_emptied: bool,
@@ -292,6 +310,7 @@ impl Flint {
             query: String::new(),
             pane: Pane::Subject,
             action_query: String::new(),
+            aim: None,
             action_selected: 0,
             list_open: false,
             blur: BlurOption::None,
@@ -417,6 +436,14 @@ impl Flint {
                 }
                 Task::none()
             }
+            Message::Query(query) if self.pane == Pane::Target => {
+                if let Some(aim) = &mut self.aim {
+                    self.just_emptied = !aim.query.is_empty() && query.is_empty();
+                    aim.query = query;
+                    aim.selected = 0;
+                }
+                Task::none()
+            }
             Message::Query(query) if self.pane == Pane::Action => {
                 self.just_emptied = !self.action_query.is_empty() && query.is_empty();
                 self.action_query = query;
@@ -434,6 +461,13 @@ impl Flint {
                 self.scroll = 0;
                 self.slide = None;
                 self.refresh();
+                Task::none()
+            }
+            Message::LeaveMode if self.pane == Pane::Target => {
+                let typed = self.aim.as_ref().is_some_and(|aim| !aim.query.is_empty());
+                if !std::mem::take(&mut self.just_emptied) && !typed {
+                    self.leave_target();
+                }
                 Task::none()
             }
             Message::LeaveMode if self.pane == Pane::Action => {
@@ -461,12 +495,34 @@ impl Flint {
                 }
                 Task::none()
             }
+            Message::Pane(Pane::Target) => {
+                if self.pane != Pane::Target {
+                    self.take_aim();
+                }
+                operation::focus(INPUT_ID)
+            }
             Message::Pane(pane) => {
                 if pane != self.pane
                     && (pane == Pane::Subject || self.rows.get(self.selected).is_some())
                 {
                     self.set_pane(pane);
                 }
+                operation::focus(INPUT_ID)
+            }
+            Message::Step(forward) => {
+                match (self.pane, forward) {
+                    (Pane::Subject, true) if self.rows.get(self.selected).is_some() => {
+                        self.set_pane(Pane::Action);
+                    }
+                    (Pane::Action, true) => self.take_aim(),
+                    (Pane::Action, false) => self.set_pane(Pane::Subject),
+                    (Pane::Target, false) => self.leave_target(),
+                    _ => {}
+                }
+                operation::focus(INPUT_ID)
+            }
+            Message::Back if self.pane == Pane::Target => {
+                self.leave_target();
                 operation::focus(INPUT_ID)
             }
             Message::Back => {
@@ -485,6 +541,19 @@ impl Flint {
                 Task::none()
             }
             Message::Move(_) if !self.list_open => Task::none(),
+            Message::Move(movement) if self.pane == Pane::Target => {
+                let count = self.choices().len();
+                let delta = match movement {
+                    Movement::Up => -1,
+                    Movement::Down => 1,
+                    Movement::Left | Movement::Right => return Task::none(),
+                };
+                if let Some(aim) = self.aim.as_mut().filter(|_| count > 0) {
+                    aim.selected =
+                        (aim.selected as isize + delta).rem_euclid(count as isize) as usize;
+                }
+                Task::none()
+            }
             Message::Move(movement) if self.pane == Pane::Action => {
                 let count = self.actions().len();
                 if count > 0 {
@@ -535,6 +604,12 @@ impl Flint {
             }
             Message::SelectAction(i) => {
                 self.action_selected = i;
+                self.activate(None)
+            }
+            Message::SelectChoice(i) => {
+                if let Some(aim) = &mut self.aim {
+                    aim.selected = i;
+                }
                 self.activate(None)
             }
             Message::Activate(shortcut) if self.selector.is_none() => self.activate(shortcut),
@@ -803,13 +878,21 @@ impl Flint {
         let action = match (shortcut, self.pane) {
             (None, Pane::Subject) => row.actions.first(),
             (None, Pane::Action) => self.actions().get(self.action_selected).copied(),
+            (None, Pane::Target) => return self.activate_on_target(),
             // While a filter is being typed, Delete edits it.
             (Some(Shortcut::Delete), Pane::Action) if !self.action_query.is_empty() => None,
+            (Some(_), Pane::Target) => None,
             (Some(_), _) => row.actions.iter().find(|a| a.shortcut == shortcut),
         };
-        let Some(action) = action.map(|action| action.id) else {
+        let Some(action) = action else {
             return Task::none();
         };
+        if action.target.is_some() {
+            let action = action.id;
+            self.aim_at(action);
+            return operation::focus(INPUT_ID);
+        }
+        let action = action.id;
         match row.target.clone() {
             Target::App(i) => {
                 let app = &self.index.apps[i];
@@ -842,6 +925,122 @@ impl Flint {
             }
         }
         self.hide()
+    }
+
+    /// Runs the waiting action on the picked target.
+    fn activate_on_target(&mut self) -> Task<Message> {
+        let Some(aim) = &self.aim else {
+            return Task::none();
+        };
+        let action = aim.action;
+        let (Some(target), Some(row)) = (
+            self.choices()
+                .get(aim.selected)
+                .map(|choice| choice.key.clone()),
+            self.rows.get(self.selected),
+        ) else {
+            return Task::none();
+        };
+        match row.target.clone() {
+            Target::App(_) => Task::none(),
+            Target::Window(id) => {
+                if let (Some(compositor), MOVE_TO_WORKSPACE, Ok(workspace)) =
+                    (&self.compositor, action, target.parse())
+                    && let Err(e) = compositor.move_to_workspace(id, workspace)
+                {
+                    eprintln!("flint: failed to move window {id}: {e}");
+                }
+                self.hide()
+            }
+            Target::Provider { provider, key } => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let Some(provider) = self.providers.get_mut(provider) else {
+                    return Task::none();
+                };
+                let effect = provider.activate_on(&key, action, &target, &cx);
+                self.apply_effect(effect)
+            }
+        }
+    }
+
+    /// Moves to the target tile when the selected action takes a target.
+    fn take_aim(&mut self) {
+        if let Some(action) = self
+            .actions()
+            .get(self.action_selected)
+            .filter(|action| action.target.is_some())
+            .map(|action| action.id)
+        {
+            self.aim_at(action);
+        }
+    }
+
+    /// Opens the target tile for `action` of the selected row, listing what it can be aimed at.
+    fn aim_at(&mut self, action: &'static str) {
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        let choices = match row.target.clone() {
+            Target::App(_) => Vec::new(),
+            Target::Window(_) => self
+                .compositor
+                .iter()
+                .filter(|_| action == MOVE_TO_WORKSPACE)
+                .flat_map(|compositor| compositor.workspaces())
+                .map(|workspace| Choice {
+                    key: workspace.id.to_string(),
+                    title: workspace.label,
+                    detail: workspace.output,
+                })
+                .collect(),
+            Target::Provider { provider, key } => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                self.providers
+                    .get_mut(provider)
+                    .map_or_else(Vec::new, |provider| provider.targets(&key, action, &cx))
+            }
+        };
+        self.aim = Some(Aim {
+            action,
+            choices,
+            query: String::new(),
+            selected: 0,
+        });
+        self.pane = Pane::Target;
+        self.list_open = true;
+        self.just_emptied = false;
+    }
+
+    /// Back from the target tile to the action it belongs to.
+    fn leave_target(&mut self) {
+        self.aim = None;
+        self.pane = Pane::Action;
+        self.just_emptied = false;
+    }
+
+    /// What the waiting action can be aimed at, filtered by what was typed, best first.
+    fn choices(&self) -> Vec<&Choice> {
+        let Some(aim) = &self.aim else {
+            return Vec::new();
+        };
+        let query = aim.query.trim();
+        if query.is_empty() {
+            return aim.choices.iter().collect();
+        }
+        let mut matcher = Matcher::new(query);
+        let mut matched: Vec<(u32, &Choice)> = aim
+            .choices
+            .iter()
+            .filter_map(|choice| Some((matcher.score(&choice.title)?.score, choice)))
+            .collect();
+        matched.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        matched.into_iter().map(|(_, choice)| choice).collect()
     }
 
     fn apply_effect(&mut self, effect: Effect) -> Task<Message> {
@@ -909,6 +1108,7 @@ impl Flint {
 
     fn set_pane(&mut self, pane: Pane) {
         self.pane = pane;
+        self.aim = None;
         self.action_query.clear();
         self.action_selected = 0;
         self.just_emptied = false;
@@ -1075,9 +1275,16 @@ impl Flint {
         } else {
             0.0
         };
+        // The target tile only shows for an action that takes one.
+        let takes_target = self
+            .actions()
+            .get(self.action_selected)
+            .is_some_and(|action| action.target.is_some());
+        let tiles = if takes_target { 3.0 } else { 2.0 };
         (
             // Never wider than the surface leaves room for.
-            (2.0 * TILE_WIDTH + TILE_GAP + 2.0 * CARD_PADDING).min(self.config.width),
+            (tiles * TILE_WIDTH + (tiles - 1.0) * TILE_GAP + 2.0 * CARD_PADDING)
+                .min(self.config.width),
             TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
         )
     }
@@ -1085,7 +1292,12 @@ impl Flint {
     /// Height of the list panel, which follows what it lists.
     fn list_height(&self) -> f32 {
         let visible = self.config.max_results.max(1);
-        let content = if self.pane == Pane::Action {
+        let content = if self.pane == Pane::Target {
+            match self.choices().len() {
+                0 => EMPTY_HEIGHT,
+                count => count.min(visible) as f32 * ROW_HEIGHT,
+            }
+        } else if self.pane == Pane::Action {
             match self.actions().len() {
                 0 => EMPTY_HEIGHT,
                 count => count.min(visible) as f32 * ROW_HEIGHT,
@@ -1178,18 +1390,43 @@ impl Flint {
             (Some(_), Some(action)) => text(action.label)
                 .size(16)
                 .font(INTER_SEMIBOLD)
-                .wrapping(Wrapping::None)
+                .center()
                 .into(),
             (Some(_), None) => text("No actions").size(14).color(p.dim(0.45)).into(),
             (None, _) => Space::new().into(),
         };
-        let mut tiles = column![
-            row![
-                self.tile(Pane::Subject, subject, p),
-                self.tile(Pane::Action, verb, p),
-            ]
-            .spacing(TILE_GAP)
-        ];
+        let mut tile_row = row![
+            self.tile(Pane::Subject, subject, p),
+            self.tile(Pane::Action, verb, p),
+        ]
+        .spacing(TILE_GAP);
+        let choices = self.choices();
+        if let Some(kind) = selected.and(action).and_then(|action| action.target) {
+            let picked = self
+                .aim
+                .as_ref()
+                .map(|aim| choices.get(aim.selected).copied());
+            let target: Element<'_, Message> = match picked {
+                Some(Some(choice)) => column![
+                    text(&choice.title)
+                        .size(16)
+                        .font(INTER_SEMIBOLD)
+                        .wrapping(Wrapping::None),
+                    text(&choice.detail)
+                        .size(12)
+                        .color(p.dim(0.45))
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .into(),
+                Some(None) => text("No matches").size(14).color(p.dim(0.45)).into(),
+                // Not picked yet: the tile says what goes in it.
+                None => text(kind).size(14).color(p.dim(0.35)).into(),
+            };
+            tile_row = tile_row.push(self.tile(Pane::Target, target, p));
+        }
+        let mut tiles = column![tile_row];
         if self.config.key_hints {
             let mut hints = row![].spacing(16).align_y(Alignment::Center);
             if self.pane == Pane::Subject {
@@ -1228,7 +1465,9 @@ impl Flint {
         .align_x(Alignment::Center);
 
         if self.list_open {
-            let list: Element<'_, Message> = if self.pane == Pane::Action {
+            let list: Element<'_, Message> = if self.pane == Pane::Target {
+                self.choice_list(&choices, p)
+            } else if self.pane == Pane::Action {
                 self.action_list(&actions, p)
             } else {
                 self.results_view(layout, p, fade)
@@ -1259,8 +1498,9 @@ impl Flint {
     ) -> Element<'a, Message> {
         let focused = self.pane == pane;
         let typed = match pane {
-            Pane::Subject => &self.query,
-            Pane::Action => &self.action_query,
+            Pane::Subject => self.query.as_str(),
+            Pane::Action => self.action_query.as_str(),
+            Pane::Target => self.aim.as_ref().map_or("", |aim| aim.query.as_str()),
         };
         let line: Element<'_, Message> = if focused {
             let placeholder = match pane {
@@ -1271,7 +1511,7 @@ impl Flint {
                     .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
                         mode.placeholder.unwrap_or(mode.label)
                     }),
-                Pane::Action => std::borrow::Cow::Borrowed(""),
+                Pane::Action | Pane::Target => std::borrow::Cow::Borrowed(""),
             };
             text_input(&placeholder, typed)
                 .id(INPUT_ID)
@@ -1292,7 +1532,7 @@ impl Flint {
                 })
                 .into()
         } else {
-            text(typed.as_str())
+            text(typed)
                 .size(13)
                 .color(p.dim(0.45))
                 .wrapping(Wrapping::None)
@@ -1375,6 +1615,47 @@ impl Flint {
                             }),
                     )
                     .on_press(Message::SelectAction(i))
+                    .into()
+                }),
+        )
+        .into()
+    }
+
+    fn choice_list<'a>(&'a self, choices: &[&'a Choice], p: Palette) -> Element<'a, Message> {
+        if choices.is_empty() {
+            return container(text("No matches").size(14).color(p.dim(0.45)))
+                .padding(Padding::from([12, 12]))
+                .into();
+        }
+        let selected = self.aim.as_ref().map_or(0, |aim| aim.selected);
+        let visible = self.config.max_results.max(1);
+        column(
+            choices
+                .iter()
+                .enumerate()
+                .skip((selected + 1).saturating_sub(visible))
+                .take(visible)
+                .map(|(i, choice)| {
+                    let selected = i == selected;
+                    mouse_area(
+                        container(
+                            row![
+                                text(&choice.title).size(14).width(Length::Fill),
+                                text(&choice.detail).size(12).color(p.dim(0.4)),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .height(ROW_HEIGHT)
+                        .width(Length::Fill)
+                        .padding(Padding::from([0, 10]))
+                        .align_y(Alignment::Center)
+                        .style(move |_| container::Style {
+                            background: selected.then_some(Background::Color(p.selected)),
+                            border: border::rounded(7),
+                            ..Default::default()
+                        }),
+                    )
+                    .on_press(Message::SelectChoice(i))
                     .into()
                 }),
         )
@@ -1846,8 +2127,7 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
         keyboard::Key::Named(Named::ArrowUp) => Some(Message::Move(Movement::Up)),
         keyboard::Key::Named(Named::ArrowLeft) => Some(Message::Move(Movement::Left)),
         keyboard::Key::Named(Named::ArrowRight) => Some(Message::Move(Movement::Right)),
-        keyboard::Key::Named(Named::Tab) if modifiers.shift() => Some(Message::Pane(Pane::Subject)),
-        keyboard::Key::Named(Named::Tab) => Some(Message::Pane(Pane::Action)),
+        keyboard::Key::Named(Named::Tab) => Some(Message::Step(!modifiers.shift())),
         keyboard::Key::Character("n" | "j") if modifiers.control() => {
             Some(Message::Move(Movement::Down))
         }
