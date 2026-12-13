@@ -1093,7 +1093,13 @@ impl Flint {
             Effect::Hide => self.hide(),
             Effect::Stay => {
                 self.set_pane(Pane::Subject);
+                // Running a row can move it up; the selection stays on the row.
+                let id = self.rows.get(self.selected).map(|row| row.id.clone());
                 self.refresh();
+                if let Some(at) = id.and_then(|id| self.rows.iter().position(|row| row.id == id)) {
+                    self.selected = at;
+                    self.keep_selection_visible();
+                }
                 operation::focus(INPUT_ID)
             }
             Effect::Enter(name) => {
