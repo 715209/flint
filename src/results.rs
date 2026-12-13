@@ -3,6 +3,7 @@
 use crate::apps::AppIndex;
 use crate::compositor::WindowInfo;
 use crate::history::History;
+use crate::screenshot::Kind;
 use crate::search::Matcher;
 use iced::widget::image;
 
@@ -14,6 +15,7 @@ pub enum Target {
     /// Index into [`AppIndex::apps`].
     App(usize),
     Window(u64),
+    Screenshot(Kind),
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,7 @@ impl Row {
         match self.target {
             Target::App(_) => "Application",
             Target::Window(_) => "Window",
+            Target::Screenshot(_) => "Command",
         }
     }
 }
@@ -104,6 +107,20 @@ pub fn rank(query: &str, index: &AppIndex, windows: &[WindowInfo], history: &His
                 },
             ));
         }
+        for kind in Kind::ALL {
+            if let Some(m) = matcher.score(kind.title()) {
+                scored.push((
+                    m.score as f32,
+                    Row {
+                        target: Target::Screenshot(kind),
+                        title: kind.title().to_string(),
+                        highlight: m.indices,
+                        detail: kind.detail().to_string(),
+                        icon: None,
+                    },
+                ));
+            }
+        }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
 
@@ -144,7 +161,18 @@ fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
 
 #[cfg(test)]
 mod tests {
-    use super::words_start_with;
+    use super::*;
+
+    #[test]
+    fn screenshot_commands_appear_only_when_searched() {
+        let (index, history) = (AppIndex::default(), History::default());
+        assert!(rank("", &index, &[], &history).is_empty());
+        let rows = rank("shot", &index, &[], &history);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.kind() == "Command"));
+        let rows = rank("shot reg", &index, &[], &history);
+        assert!(matches!(rows[0].target, Target::Screenshot(Kind::Region)));
+    }
 
     #[test]
     fn secondary_fields_match_on_word_starts_only() {

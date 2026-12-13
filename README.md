@@ -50,6 +50,8 @@ This installs `flint` and starts `flint daemon` as the systemd user service
 ```kdl
 binds {
     Mod+D { spawn "flint" "toggle"; }
+    Mod+S { spawn "flint" "screenshot" "region"; }
+    Print { spawn "flint" "screenshot" "screen"; }
 }
 ```
 
@@ -57,6 +59,19 @@ binds {
 
 `flint daemon` is the resident process; `flint toggle`, `flint show`, `flint hide` and
 `flint quit` control it over a Unix socket at `$XDG_RUNTIME_DIR/flint.sock`.
+
+### Screenshots
+
+Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
+
+- `region` freezes the focused output and lets you drag an area. Enter copies it to the
+  clipboard, `S` saves it, Escape cancels. Drag inside the selection to move it, or a corner
+  to resize it.
+- `screen` copies the focused output to the clipboard and saves it.
+- `window` asks the compositor to capture the focused window (niri only for now), so the
+  file goes to niri's `screenshot-path`.
+
+Files are saved as PNG in `screenshot_dir`. Capture uses `wlr-screencopy`.
 
 ## Configuration
 
