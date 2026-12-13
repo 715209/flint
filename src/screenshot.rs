@@ -85,6 +85,7 @@ pub fn save(png: &[u8], config: &Config) -> io::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     let stamp = timestamp();
     // Two captures within a second get distinct names.
+    use std::os::unix::fs::OpenOptionsExt;
     for n in 1.. {
         let name = match n {
             1 => format!("Screenshot from {stamp}.png"),
@@ -94,6 +95,7 @@ pub fn save(png: &[u8], config: &Config) -> io::Result<PathBuf> {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(mut file) => {
