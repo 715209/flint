@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -271,7 +271,9 @@ impl Store {
 }
 
 pub struct ClipboardHistory {
-    enabled: bool,
+    enabled: Arc<AtomicBool>,
+    watcher_started: bool,
+    notify: Notify,
     store: Arc<Mutex<Store>>,
     max_entries: Arc<AtomicUsize>,
     icon: svg::Handle,
@@ -291,38 +293,67 @@ impl ClipboardHistory {
                 icons: HashMap::new(),
             }
         }));
-        let max_entries = Arc::new(AtomicUsize::new(cfg.max_entries));
-        if cfg.enabled {
-            let store_bg = Arc::clone(&store);
-            let max_bg = Arc::clone(&max_entries);
-            std::thread::Builder::new()
-                .name("flint-clipboard".into())
-                .spawn(move || {
-                    load_existing_thumbnails(&store_bg, &notify);
-                    run_watcher(store_bg, max_bg, notify);
-                })
-                .ok();
-        }
-        Self {
-            enabled: cfg.enabled,
+        let mut provider = Self {
+            enabled: Arc::new(AtomicBool::new(cfg.enabled)),
+            watcher_started: false,
+            notify,
             store,
-            max_entries,
+            max_entries: Arc::new(AtomicUsize::new(cfg.max_entries)),
             icon: svg::Handle::from_memory(
                 include_bytes!("../../assets/icons/clipboard.svg").as_slice(),
             ),
+        };
+        if cfg.enabled {
+            provider.start_watcher();
         }
+        provider
     }
 
-    fn sync_config(&self, cx: &Context) {
-        self.max_entries
-            .store(cx.config.clipboard.max_entries, Ordering::Relaxed);
+    fn start_watcher(&mut self) {
+        if self.watcher_started {
+            return;
+        }
+        self.watcher_started = true;
+        let store_bg = Arc::clone(&self.store);
+        let enabled_bg = Arc::clone(&self.enabled);
+        let max_bg = Arc::clone(&self.max_entries);
+        let notify = self.notify.clone();
+        std::thread::Builder::new()
+            .name("flint-clipboard".into())
+            .spawn(move || {
+                {
+                    let mut guard = store_bg.lock().expect("clipboard store lock poisoned");
+                    if guard.dir.is_none() {
+                        *guard = Store::load(data_dir());
+                        if !guard.entries.is_empty() {
+                            notify.changed();
+                        }
+                    }
+                }
+                load_existing_thumbnails(&store_bg, &notify);
+                run_watcher(store_bg, enabled_bg, max_bg, notify);
+            })
+            .ok();
+    }
+
+    fn sync_config(&mut self, cfg: &crate::config::ClipboardConfig) {
+        self.enabled.store(cfg.enabled, Ordering::Relaxed);
+        self.max_entries.store(cfg.max_entries, Ordering::Relaxed);
+        if cfg.enabled && !self.watcher_started {
+            self.start_watcher();
+        }
     }
 }
 
 impl Provider for ClipboardHistory {
+    fn shown(&mut self) {
+        let cfg = Config::load().clipboard;
+        self.sync_config(&cfg);
+    }
+
     fn search(&mut self, query: &str, cx: &Context) -> Vec<Item> {
-        self.sync_config(cx);
-        if !self.enabled || !cx.config.clipboard.enabled || query.trim().is_empty() {
+        self.sync_config(&cx.config.clipboard);
+        if !cx.config.clipboard.enabled || query.trim().is_empty() {
             return Vec::new();
         }
         let title = "Clipboard history";
@@ -342,15 +373,15 @@ impl Provider for ClipboardHistory {
     }
 
     fn mode(&self) -> Option<Mode> {
-        self.enabled.then_some(Mode {
+        self.enabled.load(Ordering::Relaxed).then_some(Mode {
             name: "clipboard",
             label: "Clipboard",
         })
     }
 
     fn list(&mut self, query: &str, cx: &Context) -> Vec<Item> {
-        self.sync_config(cx);
-        if !self.enabled || !cx.config.clipboard.enabled {
+        self.sync_config(&cx.config.clipboard);
+        if !cx.config.clipboard.enabled {
             return Vec::new();
         }
         let store = self.store.lock().expect("clipboard store lock poisoned");
@@ -659,6 +690,7 @@ impl ActiveOffer {
 struct WatcherState {
     conn: Connection,
     store: Arc<Mutex<Store>>,
+    enabled: Arc<AtomicBool>,
     max_entries: Arc<AtomicUsize>,
     notify: Notify,
 
@@ -685,6 +717,10 @@ impl WatcherState {
             ActiveOffer::Wlr(o) => o.id(),
         };
         let mimes = self.pending_mimes.remove(&id).unwrap_or_default();
+        if !self.enabled.load(Ordering::Relaxed) {
+            self.selection_offer = Some(offer);
+            return;
+        }
         let action = choose_mime(&mimes);
         match action {
             SelectionAction::Skip => {}
@@ -748,7 +784,12 @@ impl WatcherState {
     }
 }
 
-fn run_watcher(store: Arc<Mutex<Store>>, max_entries: Arc<AtomicUsize>, notify: Notify) {
+fn run_watcher(
+    store: Arc<Mutex<Store>>,
+    enabled: Arc<AtomicBool>,
+    max_entries: Arc<AtomicUsize>,
+    notify: Notify,
+) {
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
         Err(e) => {
@@ -763,6 +804,7 @@ fn run_watcher(store: Arc<Mutex<Store>>, max_entries: Arc<AtomicUsize>, notify: 
     let mut state = WatcherState {
         conn: conn.clone(),
         store,
+        enabled,
         max_entries,
         notify,
         seat: None,
@@ -1202,7 +1244,9 @@ mod tests {
         store.record_image(&png, w, h, thumb, 10, now);
 
         let mut provider = ClipboardHistory {
-            enabled: true,
+            enabled: Arc::new(AtomicBool::new(true)),
+            watcher_started: true,
+            notify: Notify::new(),
             store: Arc::new(Mutex::new(store)),
             max_entries: Arc::new(AtomicUsize::new(10)),
             icon: svg::Handle::from_memory(
