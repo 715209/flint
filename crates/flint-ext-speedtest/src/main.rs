@@ -1,6 +1,6 @@
 //! Measures internet speed against Cloudflare's speed endpoints and reports it live.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -11,10 +11,14 @@ use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 const ENDPOINT: &str = "https://speed.cloudflare.com";
 const PING_BYTES: u64 = 1_000;
 const PING_TRIES: usize = 3;
-const DOWNLOAD_BYTES: u64 = 10_000_000;
-const UPLOAD_BYTES: u64 = 5_000_000;
+// Measure over a time window so slow links get a speed instead of a timeout.
+const DOWNLOAD_WINDOW: Duration = Duration::from_secs(10);
+const UPLOAD_WINDOW: Duration = Duration::from_secs(10);
+const UPLOAD_CHUNK: u64 = 1_000_000;
+// Asked for up front; reading stops at the window, so fast links never receive it all.
+const DOWNLOAD_BYTES: u64 = 1_000_000_000;
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY: &str = "speedtest";
 const COPY: &str = "copy";
 const CANCEL: &str = "cancel";
@@ -110,62 +114,91 @@ impl State {
     }
 }
 
-/// Transfers `bytes` down (no payload) or up (payload) and returns how many bytes were moved
-/// and how long it took.
-fn transfer(
-    agent: &ureq::Agent,
-    bytes: u64,
-    payload: Option<&[u8]>,
-) -> Result<(u64, Duration), String> {
-    let start = Instant::now();
-    let result = match payload {
-        None => {
-            let mut response = agent
-                .get(format!("{ENDPOINT}/__down?bytes={bytes}"))
-                .call()
-                .map_err(|error| error.to_string())?;
-            let mut moved = 0u64;
-            let mut reader = response.body_mut().as_reader();
-            let mut buffer = [0u8; 65536];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break Ok(()),
-                    Ok(n) => moved += n as u64,
-                    Err(error) => break Err(error.to_string()),
-                }
-            }
-            .map(|()| moved)
-        }
-        Some(payload) => agent
-            .post(format!("{ENDPOINT}/__up"))
-            .send(payload)
-            .map_err(|error| error.to_string())
-            .map(|_| payload.len() as u64),
-    };
-    result.map(|moved| (moved, start.elapsed()))
+fn cancelled(receiver: &Receiver<()>) -> bool {
+    receiver.recv_timeout(Duration::ZERO) != Err(RecvTimeoutError::Timeout)
 }
 
-fn measure_ping() -> Result<Duration, String> {
+/// Downloads until the window ends, the body does, or the measurement is cancelled.
+/// Returns bytes moved and how long it took.
+fn download_transfer(receiver: &Receiver<()>) -> Result<(u64, Duration), String> {
+    let start = Instant::now();
+    let mut response = TRANSFERS
+        .get(format!("{ENDPOINT}/__down?bytes={DOWNLOAD_BYTES}"))
+        .call()
+        .map_err(|error| error.to_string())?;
+    let mut moved = 0u64;
+    let mut reader = response.body_mut().as_reader();
+    let mut buffer = [0u8; 65536];
+    loop {
+        if cancelled(receiver) || start.elapsed() >= DOWNLOAD_WINDOW {
+            break;
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => moved += n as u64,
+            Err(error) if moved == 0 => return Err(error.to_string()),
+            Err(_) => break,
+        }
+    }
+    Ok((moved, start.elapsed()))
+}
+
+/// Uploads a chunk at a time until the window ends or the measurement is cancelled.
+fn upload_transfer(receiver: &Receiver<()>) -> Result<(u64, Duration), String> {
+    let payload = vec![0u8; UPLOAD_CHUNK as usize];
+    let start = Instant::now();
+    let mut moved = 0u64;
+    loop {
+        if cancelled(receiver) || start.elapsed() >= UPLOAD_WINDOW {
+            break;
+        }
+        let sent = TRANSFERS
+            .post(format!("{ENDPOINT}/__up"))
+            .send(&payload[..])
+            .map_err(|error| error.to_string());
+        if sent.is_err() && moved > 0 {
+            break;
+        }
+        sent?;
+        moved += payload.len() as u64;
+    }
+    Ok((moved, start.elapsed()))
+}
+
+fn measure_ping(receiver: &Receiver<()>) -> Result<Duration, String> {
     let mut best: Option<Duration> = None;
     let mut last_error = String::new();
     for _ in 0..PING_TRIES {
-        match transfer(&PINGS, PING_BYTES, None) {
-            Ok((_, elapsed)) => best = Some(best.map_or(elapsed, |b| b.min(elapsed))),
-            Err(error) => last_error = error,
+        if cancelled(receiver) {
+            break;
+        }
+        let start = Instant::now();
+        match PINGS
+            .get(format!("{ENDPOINT}/__down?bytes={PING_BYTES}"))
+            .call()
+        {
+            Ok(mut response) => {
+                let mut sink = Vec::new();
+                let mut reader = response.body_mut().as_reader();
+                if let Err(error) = io::copy(&mut reader, &mut sink) {
+                    last_error = error.to_string();
+                } else {
+                    let elapsed = start.elapsed();
+                    best = Some(best.map_or(elapsed, |b| b.min(elapsed)));
+                }
+            }
+            Err(error) => last_error = error.to_string(),
         }
     }
     best.ok_or(last_error)
 }
 
-fn measure_download() -> Result<f64, String> {
-    transfer(&TRANSFERS, DOWNLOAD_BYTES, None)
-        .map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
+fn measure_download(receiver: &Receiver<()>) -> Result<f64, String> {
+    download_transfer(receiver).map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
 }
 
-fn measure_upload() -> Result<f64, String> {
-    let payload = vec![0u8; UPLOAD_BYTES as usize];
-    transfer(&TRANSFERS, UPLOAD_BYTES, Some(&payload))
-        .map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
+fn measure_upload(receiver: &Receiver<()>) -> Result<f64, String> {
+    upload_transfer(receiver).map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
 }
 
 struct Job {
@@ -177,9 +210,9 @@ impl Job {
     fn run(
         self,
         state: &Mutex<State>,
-        ping: impl Fn() -> Result<Duration, String>,
-        download: impl Fn() -> Result<f64, String>,
-        upload: impl Fn() -> Result<f64, String>,
+        ping: impl Fn(&Receiver<()>) -> Result<Duration, String>,
+        download: impl Fn(&Receiver<()>) -> Result<f64, String>,
+        upload: impl Fn(&Receiver<()>) -> Result<f64, String>,
         mut changed: impl FnMut(),
     ) {
         macro_rules! phase {
@@ -187,7 +220,7 @@ impl Job {
                 if self.receiver.recv_timeout(Duration::ZERO) != Err(RecvTimeoutError::Timeout) {
                     return;
                 }
-                let measured = $measure();
+                let measured = $measure(&self.receiver);
                 {
                     let mut state = state.lock().unwrap();
                     if state.generation != self.generation {
@@ -373,9 +406,9 @@ mod tests {
         }
         .run(
             &state,
-            || Ok(Duration::from_millis(12)),
-            || Ok(480e6),
-            || Ok(39e6),
+            |_| Ok(Duration::from_millis(12)),
+            |_| Ok(480e6),
+            |_| Ok(39e6),
             || changes += 1,
         );
         assert_eq!(changes, 3);
@@ -404,9 +437,9 @@ mod tests {
         }
         .run(
             &state,
-            || Ok(Duration::from_millis(12)),
-            || Err("offline".into()),
-            || unreachable!(),
+            |_| Ok(Duration::from_millis(12)),
+            |_| Err("offline".into()),
+            |_| panic!("a failed phase ends the measurement"),
             || {},
         );
         let status = &state.lock().unwrap().status;
