@@ -167,6 +167,12 @@ impl Host {
     }
 
     pub fn shown(&mut self) {
+        self.next_id += 1;
+        {
+            let mut state = self.state.0.lock().expect("extension state lock poisoned");
+            state.latest_id = self.next_id;
+            state.snapshot = None;
+        }
         self.ensure_running();
         self.send(json!({"type": "shown"}));
     }
@@ -539,6 +545,43 @@ mod tests {
         }
         assert!(accept_results(&state, 2, 3, vec![item("main")]));
         assert!(!state.0.lock().unwrap().snapshot.as_ref().unwrap().mode);
+    }
+
+    #[test]
+    fn shown_discards_previous_snapshot_and_invalidates_old_query() {
+        let config = crate::config::Config::default();
+        let notify = Notify::new();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        {
+            let mut current = state.0.lock().unwrap();
+            current.latest_id = 3;
+            current.snapshot = Some(Snapshot {
+                id: 3,
+                mode: true,
+                items: vec![item("previous")],
+            });
+        }
+        let mut host = Host {
+            name: "shown-test",
+            command: Vec::new(),
+            directory: PathBuf::from("."),
+            bundled_dir: None,
+            settings: serde_json::json!({}),
+            notify,
+            icons,
+            state: state.clone(),
+            next_id: 3,
+            last_spawn: Some(Instant::now()),
+            running: None,
+        };
+
+        host.shown();
+
+        assert!(host.snapshot().is_none());
+        assert_eq!(host.latest_id(), 4);
+        assert!(!accept_results(&state, 0, 3, vec![item("late previous")]));
+        assert!(host.snapshot().is_none());
     }
 
     #[test]
