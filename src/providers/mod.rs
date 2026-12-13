@@ -229,6 +229,11 @@ pub trait Provider: Send {
         Vec::new()
     }
 
+    /// The one of `text_actions` that Enter should run before the user picked another.
+    fn text_default(&self) -> Option<&str> {
+        None
+    }
+
     /// What a text action with an [`Action::target`] can be aimed at for `text`.
     fn text_targets(&mut self, _action: &str, _text: &str, _cx: &Context) -> Vec<Choice> {
         Vec::new()

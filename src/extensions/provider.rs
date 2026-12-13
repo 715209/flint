@@ -35,6 +35,8 @@ pub struct ExtensionProvider {
     text_targets: HashMap<String, Vec<Choice>>,
     /// The query the process was last asked, to ask again from inside one of its rows.
     asked: Option<(String, bool)>,
+    /// The rows stepped into, as last seen, for when what is typed outside stops matching.
+    entered: HashMap<String, ProcessItem>,
 }
 
 impl ExtensionProvider {
@@ -75,6 +77,7 @@ impl ExtensionProvider {
         Self {
             text_actions,
             text_targets: HashMap::new(),
+            entered: HashMap::new(),
             manifest,
             host,
             icons,
@@ -436,6 +439,11 @@ impl Provider for ExtensionProvider {
         self.text_actions.clone()
     }
 
+    fn text_default(&self) -> Option<&str> {
+        let action = self.manifest.text_actions.iter().find(|a| a.default)?;
+        Some(&action.id)
+    }
+
     fn text_targets(&mut self, action: &str, text: &str, _cx: &Context<'_>) -> Vec<Choice> {
         let answer = self
             .host
@@ -479,11 +487,17 @@ impl Provider for ExtensionProvider {
         let key = Self::item_key_value(key)?;
         self.ask_again();
         let snapshot = self.host.as_ref().and_then(Host::snapshot)?;
-        let parent = find_item(snapshot.items, key).filter(|item| !item.children.is_empty())?;
+        let filtered = self
+            .asked
+            .as_ref()
+            .is_some_and(|(asked, _)| !asked.trim().is_empty());
+        let found = find_item(snapshot.items, key).filter(|item| !item.children.is_empty());
+        let parent = keep_entered(&mut self.entered, key, found, filtered)?;
         Some(self.child_items(parent, query))
     }
 
     fn shown(&mut self) {
+        self.entered.clear();
         self.armed = None;
         self.last_query = None;
         self.last_sent = None;
@@ -530,6 +544,27 @@ fn item_actions(
 }
 
 /// The item with `key`, at any depth.
+/// The row stepped into: as `found` now, or as last seen when a filter may be what hides it.
+/// Without a filter a missing row is gone.
+fn keep_entered(
+    entered: &mut HashMap<String, ProcessItem>,
+    key: &str,
+    found: Option<ProcessItem>,
+    filtered: bool,
+) -> Option<ProcessItem> {
+    match found {
+        Some(item) => {
+            entered.insert(key.to_owned(), item.clone());
+            Some(item)
+        }
+        None if filtered => entered.get(key).cloned(),
+        None => {
+            entered.remove(key);
+            None
+        }
+    }
+}
+
 fn find_item(items: Vec<ProcessItem>, key: &str) -> Option<ProcessItem> {
     items.into_iter().find_map(|item| {
         if item.key == key {
@@ -911,6 +946,43 @@ mod tests {
         assert_eq!(found("device").as_deref(), Some("Headphones"));
         assert_eq!(found("device/forget/sure").as_deref(), Some("Really"));
         assert_eq!(found("missing"), None);
+    }
+
+    #[test]
+    fn a_row_stepped_into_stays_when_the_filter_outside_stops_matching() {
+        let mut entered = HashMap::new();
+        let player = || {
+            process_item(
+                "player",
+                "Song",
+                vec![process_item("next", "Next", Vec::new())],
+            )
+        };
+        let title = |item: Option<ProcessItem>| item.map(|item| item.title);
+
+        // Never seen: nothing to fall back on.
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, true)),
+            None
+        );
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", Some(player()), true)).as_deref(),
+            Some("Song")
+        );
+        // The track changed and the filter no longer matches it.
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, true)).as_deref(),
+            Some("Song")
+        );
+        // Without a filter the row is really gone, and stays gone.
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, false)),
+            None
+        );
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, true)),
+            None
+        );
     }
 
     #[test]

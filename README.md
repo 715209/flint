@@ -113,8 +113,8 @@ What a result can do besides Enter:
 
 Whatever you type in the main search is also offered as a **Text** row, always the last one,
 so it never pushes a match down and is the only row when nothing matches. With the list
-open, Up from the first row reaches it. Enter copies the text. Tab shows its other actions:
-**Search the web**, **Search with…** (pick the engine), **Search GIFs**, and
+open, Up from the first row reaches it. Enter searches the web for it. Tab shows its other
+actions: **Copy**, **Search with…** (pick the engine), **Search GIFs**, and
 **Translate to…** (pick the language). Enter runs the action you picked last time.
 Extensions add their own actions to this row; see
 [docs/extensions.md](docs/extensions.md).

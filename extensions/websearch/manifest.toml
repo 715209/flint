@@ -6,6 +6,7 @@ search = true
 [[text_action]]
 id = "search"
 label = "Search the web"
+default = true
 
 [[text_action]]
 id = "search-with"

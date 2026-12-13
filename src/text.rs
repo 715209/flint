@@ -14,13 +14,24 @@ const COPY: &str = "copy";
 /// The row for `text`: Copy, then every text action the providers offer.
 pub fn row(text: &str, providers: &[Box<dyn Provider>], usage: &Usage) -> Row {
     let mut actions = vec![Action::new(COPY, "Copy")];
+    let mut leads = false;
     for provider in providers {
         let name = provider.name();
-        actions.extend(provider.text_actions().into_iter().map(|action| Action {
-            // Ids only have to be unique within their provider.
-            id: intern(format!("{name}/{}", action.id)),
-            ..action
-        }));
+        let default = provider.text_default();
+        for action in provider.text_actions() {
+            let at = if !leads && default == Some(action.id) {
+                leads = true;
+                0
+            } else {
+                actions.len()
+            };
+            let action = Action {
+                // Ids only have to be unique within their provider.
+                id: intern(format!("{name}/{}", action.id)),
+                ..action
+            };
+            actions.insert(at, action);
+        }
     }
     // The action picked last time is the one Enter runs.
     if let Some(at) = usage
@@ -121,6 +132,10 @@ mod tests {
             ]
         }
 
+        fn text_default(&self) -> Option<&str> {
+            (self.name == "two").then_some("go")
+        }
+
         fn text_targets(&mut self, action: &str, text: &str, _cx: &Context) -> Vec<Choice> {
             vec![Choice {
                 key: format!("{}:{action}:{text}", self.name),
@@ -175,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn offers_copy_then_what_each_provider_can_do_with_text() {
+    fn offers_the_default_then_copy_then_what_each_provider_can_do_with_text() {
         let providers = providers(&Calls::default());
         let mut usage = Usage::default();
         let ids = |usage: &Usage| -> Vec<&str> {
@@ -187,20 +202,20 @@ mod tests {
         };
         assert_eq!(
             ids(&usage),
-            ["copy", "one/go", "one/to", "two/go", "two/to"]
+            ["two/go", "copy", "one/go", "one/to", "two/to"]
         );
 
         let row = row("hi", &providers, &usage);
         assert_eq!(row.title, "hi");
         assert_eq!(row.actions[0].target, None);
-        assert_eq!(row.actions[2].label, "Send to…");
-        assert_eq!(row.actions[2].target, Some("Place"));
+        assert_eq!(row.actions[3].label, "Send to…");
+        assert_eq!(row.actions[3].target, Some("Place"));
 
         // Remembered for the row, whatever the text was.
-        usage.choose(&row.id, "two/go");
+        usage.choose(&row.id, "one/to");
         assert_eq!(
             ids(&usage),
-            ["two/go", "copy", "one/go", "one/to", "two/to"]
+            ["one/to", "two/go", "copy", "one/go", "two/to"]
         );
     }
 

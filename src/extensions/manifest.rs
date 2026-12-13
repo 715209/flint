@@ -38,6 +38,9 @@ pub struct TextAction {
     pub label: String,
     /// What the action needs picked first, named as the empty target tile shows it.
     pub target: Option<String>,
+    /// Listed ahead of Copy, so Enter runs it on text nothing else matches.
+    #[serde(default)]
+    pub default: bool,
 }
 
 #[derive(Deserialize)]

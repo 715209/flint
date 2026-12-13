@@ -58,6 +58,8 @@ icon = "system-reboot"
 # Things the program can do with whatever the user typed. Each is offered as an action of
 # the Text row in the main search. `target` names what has to be picked first (shown in
 # the empty target tile); leave it out for an action that needs nothing more.
+# `default = true` lists the action first, ahead of Copy, so Enter runs it until the user
+# picks another; the first extension that asks for it gets it.
 [[text_action]]
 id = "translate"
 label = "Translate to…"
