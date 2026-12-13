@@ -288,6 +288,10 @@ impl ExtensionProvider {
 }
 
 impl Provider for ExtensionProvider {
+    fn name(&self) -> &str {
+        self.manifest.name
+    }
+
     fn search(&mut self, query: &str, _cx: &Context<'_>) -> Vec<Item> {
         self.query_changed(query);
         if query.trim().is_empty() {

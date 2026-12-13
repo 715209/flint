@@ -42,6 +42,14 @@ impl Dmenu {
 }
 
 impl Provider for Dmenu {
+    fn name(&self) -> &str {
+        "dmenu"
+    }
+
+    fn learns(&self) -> bool {
+        false
+    }
+
     fn mode(&self) -> Option<Mode<'_>> {
         let pending = self.pending.lock().unwrap();
         let session = pending.as_ref()?;

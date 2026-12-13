@@ -42,6 +42,7 @@ use crate::screenshot::{self, Kind};
 use crate::search::Matcher;
 use crate::selector::{self, Selector};
 use crate::theme::Palette;
+use crate::usage::Usage;
 
 const INPUT_ID: &str = "query";
 const TILE_WIDTH: f32 = 176.0;
@@ -244,6 +245,7 @@ struct Flint {
     palette: Palette,
     index: Arc<AppIndex>,
     history: History,
+    usage: Usage,
     compositor: Option<Arc<dyn Compositor>>,
     search_icon: svg::Handle,
     _notify: Notify,
@@ -296,6 +298,7 @@ impl Flint {
             palette: Palette::new(&config),
             index: Arc::default(),
             history: History::load(),
+            usage: Usage::load(),
             compositor: compositor::detect(),
             search_icon: svg::Handle::from_memory(
                 include_bytes!("../assets/icons/search.svg").as_slice(),
@@ -897,12 +900,19 @@ impl Flint {
             self.aim_at(action);
             return operation::focus(INPUT_ID);
         }
+        // Removing something is not using it.
+        let learn = action.shortcut != Some(Shortcut::Delete);
+        let picked = shortcut.is_none() && self.pane == Pane::Action;
         let action = action.id;
+        let row_id = row.id.clone();
         match row.target.clone() {
             Target::App(i) => {
                 let app = &self.index.apps[i];
                 match apps::launch(app, &self.config) {
-                    Ok(()) => self.history.record(&app.id),
+                    Ok(()) => {
+                        self.history.record(&app.id);
+                        self.usage.record(&row_id, &self.query);
+                    }
                     Err(e) => eprintln!("flint: failed to launch {}: {e}", app.id),
                 }
             }
@@ -912,8 +922,10 @@ impl Flint {
                         "close" => compositor.close(id),
                         _ => compositor.focus(id),
                     };
-                    if let Err(e) = result {
-                        eprintln!("flint: failed to {action} window {id}: {e}");
+                    match result {
+                        Ok(()) if action != "close" => self.used_window(id, &row_id),
+                        Ok(()) => {}
+                        Err(e) => eprintln!("flint: failed to {action} window {id}: {e}"),
                     }
                 }
             }
@@ -925,6 +937,12 @@ impl Flint {
                 let Some(provider) = self.providers.get_mut(provider) else {
                     return Task::none();
                 };
+                if learn && provider.learns() {
+                    self.usage.record(&row_id, &self.query);
+                    if picked {
+                        self.usage.choose(&row_id, action);
+                    }
+                }
                 let effect = provider.activate(&key, action, &cx);
                 return self.apply_effect(effect);
             }
@@ -951,9 +969,14 @@ impl Flint {
             Target::Window(id) => {
                 if let (Some(compositor), MOVE_TO_WORKSPACE, Ok(workspace)) =
                     (&self.compositor, action, target.parse())
-                    && let Err(e) = compositor.move_to_workspace(id, workspace)
                 {
-                    eprintln!("flint: failed to move window {id}: {e}");
+                    match compositor.move_to_workspace(id, workspace) {
+                        Ok(()) => {
+                            let row_id = row.id.clone();
+                            self.used_window(id, &row_id);
+                        }
+                        Err(e) => eprintln!("flint: failed to move window {id}: {e}"),
+                    }
                 }
                 self.hide()
             }
@@ -965,9 +988,26 @@ impl Flint {
                 let Some(provider) = self.providers.get_mut(provider) else {
                     return Task::none();
                 };
+                if provider.learns() {
+                    self.usage.record(&row.id, &self.query);
+                    self.usage.choose(&row.id, action);
+                }
                 let effect = provider.activate_on(&key, action, &target, &cx);
                 self.apply_effect(effect)
             }
+        }
+    }
+
+    /// Counts acting on a window as use of the window row and of its app.
+    fn used_window(&mut self, id: u64, row_id: &str) {
+        self.usage.record(row_id, &self.query);
+        let app = self
+            .windows
+            .iter()
+            .find(|window| window.id == id)
+            .and_then(|window| self.index.by_app_id(&window.app_id));
+        if let Some(app) = app {
+            self.history.record(&app.id);
         }
     }
 
@@ -1102,7 +1142,7 @@ impl Flint {
             self.providers
                 .get_mut(index)
                 .map_or_else(Vec::new, |provider| {
-                    providers::rank_mode(index, provider.as_mut(), &self.query, &cx)
+                    providers::rank_mode(index, provider.as_mut(), &self.query, &self.usage, &cx)
                 })
         } else {
             results::rank(
@@ -1110,6 +1150,7 @@ impl Flint {
                 &self.index,
                 &self.windows,
                 &self.history,
+                &self.usage,
                 &mut self.providers,
                 &cx,
             )

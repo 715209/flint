@@ -37,6 +37,14 @@ impl fend_core::Interrupt for Timeout {
 }
 
 impl Provider for Calculator {
+    fn name(&self) -> &str {
+        "calculator"
+    }
+
+    fn learns(&self) -> bool {
+        false
+    }
+
     fn search(&mut self, query: &str, _cx: &Context) -> Vec<Item> {
         let query = query.trim();
         let raw = match &self.last {
@@ -245,7 +253,15 @@ mod tests {
             }],
         };
         let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(Calculator::new())];
-        let rows = rank("1+1", &index, &[], &History::default(), &mut providers, &cx);
+        let rows = rank(
+            "1+1",
+            &index,
+            &[],
+            &History::default(),
+            &crate::usage::Usage::default(),
+            &mut providers,
+            &cx,
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "2");
         assert_eq!(rows[0].kind, "Calculator");

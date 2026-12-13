@@ -7,6 +7,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Entries kept; beyond this the least used half is dropped.
+const MAX_ENTRIES: usize = 8192;
+
 /// A launch counts half as much after this long.
 const HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
 
@@ -51,10 +54,37 @@ impl History {
 
     /// Records a launch of `id` now and persists the history.
     pub fn record(&mut self, id: &str) {
-        self.record_at(id, now());
+        self.record_all([id]);
+    }
+
+    /// Records a launch of every id now and persists the history once.
+    pub fn record_all<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        let now = now();
+        for id in ids {
+            self.record_at(id, now);
+        }
+        self.prune(now);
         if let Err(e) = self.save() {
             eprintln!("flint: cannot save history: {e}");
         }
+    }
+
+    fn prune(&mut self, now: u64) {
+        if self.entries.len() <= MAX_ENTRIES {
+            return;
+        }
+        let mut ids: Vec<(f32, String)> = self
+            .entries
+            .keys()
+            .map(|id| (self.frecency_at(id, now), id.clone()))
+            .collect();
+        ids.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let keep: std::collections::HashSet<String> = ids
+            .into_iter()
+            .take(MAX_ENTRIES / 2)
+            .map(|(_, id)| id)
+            .collect();
+        self.entries.retain(|id, _| keep.contains(id));
     }
 
     /// Frecency of `id`: 0.0 when never launched, growing with launch count and recency.
@@ -100,7 +130,7 @@ fn decay(age_secs: u64) -> f64 {
 
 /// Writes to a sibling temp file and renames it over `path`, so readers never see a
 /// partial file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let mut tmp = path.as_os_str().to_owned();
@@ -133,6 +163,19 @@ mod tests {
     #[test]
     fn never_launched_is_zero() {
         assert_eq!(History::default().frecency_at("a", T0), 0.0);
+    }
+
+    #[test]
+    fn the_least_used_half_is_dropped_when_full() {
+        let mut h = History::default();
+        for i in 0..=MAX_ENTRIES {
+            h.record_at(&format!("once{i}"), T0);
+        }
+        h.record_at("often", T0);
+        h.record_at("often", T0);
+        h.prune(T0);
+        assert!(h.entries.len() <= MAX_ENTRIES);
+        assert!(h.frecency_at("often", T0) > 0.0);
     }
 
     #[test]

@@ -118,6 +118,24 @@ Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
 
 Files are saved as PNG in `screenshot_dir`. Capture uses `wlr-screencopy`.
 
+### What flint learns
+
+Flint orders results by what you ran before, and forgets slowly: a use counts half after
+a week.
+
+- With nothing typed, the apps you launch most come first. Jumping to a window counts as
+  use of its app.
+- What you picked for a typed text wins for that text next time: pick Steam for `st` and
+  `s` or `st` leads with Steam.
+- Extension results you run often move up, in the main search and inside their mode.
+- Enter runs the action you picked last time for that result. Pick another one from the
+  action list to change it.
+
+Clipboard entries, calculator results and dmenu lines are never recorded. The rest is kept
+in `~/.local/state/flint` (`history.json`, `usage.json`, `picks.json`, `actions.json`,
+`files.json`), readable by you only; it includes the beginnings of what you typed and the
+web addresses you opened. Delete the files to start over.
+
 ### Clipboard history
 
 Type `clipboard` in the launcher and open **Clipboard history**, or run `flint show clipboard`

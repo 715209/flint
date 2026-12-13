@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::screenshot::Kind;
+use crate::usage::Usage;
 
 pub(crate) mod calc;
 pub(crate) mod clipboard_history;
@@ -167,6 +168,21 @@ pub enum Effect {
 }
 
 pub trait Provider: Send {
+    /// Stable name, unique among providers; part of the ids usage is remembered under.
+    fn name(&self) -> &str;
+
+    /// Whether what the user runs here may be remembered. Not for rows that hold the
+    /// user's own data (clipboard entries, piped-in lines) or never come back.
+    fn learns(&self) -> bool {
+        true
+    }
+
+    /// Whether rows the user runs more often should be listed first. Not for providers
+    /// whose order means something (newest first) or that rank by their own history.
+    fn ranks_by_use(&self) -> bool {
+        true
+    }
+
     /// Rows merged into the main search. Called on every keystroke: must not block (read cached state only).
     fn search(&mut self, _query: &str, _cx: &Context) -> Vec<Item> {
         Vec::new()
@@ -222,26 +238,24 @@ pub fn rank_mode(
     provider_index: usize,
     provider: &mut dyn Provider,
     query: &str,
+    usage: &Usage,
     cx: &Context<'_>,
 ) -> Vec<crate::results::Row> {
-    provider
-        .list(query, cx)
+    let items = provider.list(query, cx);
+    let mut rows: Vec<crate::results::Row> = items
         .into_iter()
-        .take(MAX_MODE_ROWS)
-        .map(|item| crate::results::Row {
-            target: crate::results::Target::Provider {
-                provider: provider_index,
-                key: item.key,
-            },
-            title: item.title,
-            highlight: item.highlight,
-            detail: item.detail,
-            kind: item.kind,
-            actions: item.actions,
-            icon: item.icon,
-            preview: item.preview,
-        })
-        .collect()
+        .map(|item| crate::results::provider_row(provider_index, provider.name(), item, usage))
+        .collect();
+    if provider.ranks_by_use() {
+        // Stable, so rows never run keep the provider's order.
+        let learned = |row: &crate::results::Row| match query.trim().is_empty() {
+            true => usage.uses(&row.id),
+            false => usage.picks(&row.id, query),
+        };
+        rows.sort_by(|a, b| learned(b).total_cmp(&learned(a)));
+    }
+    rows.truncate(MAX_MODE_ROWS);
+    rows
 }
 
 #[cfg(test)]
@@ -251,6 +265,10 @@ mod tests {
     struct Ordered;
 
     impl Provider for Ordered {
+        fn name(&self) -> &str {
+            "ordered"
+        }
+
         fn mode(&self) -> Option<Mode<'_>> {
             Some(Mode {
                 name: "ordered",
@@ -291,7 +309,7 @@ mod tests {
         };
         let mut provider = Ordered;
         assert_eq!(provider.mode().unwrap().name, "ordered");
-        let rows = rank_mode(2, &mut provider, "", &cx);
+        let rows = rank_mode(2, &mut provider, "", &Usage::default(), &cx);
         assert_eq!(
             rows.iter()
                 .map(|row| row.title.as_str())
@@ -302,5 +320,26 @@ mod tests {
             &row.target,
             crate::results::Target::Provider { provider: 2, .. }
         )));
+    }
+
+    #[test]
+    fn mode_rows_run_before_come_first() {
+        let config = Config::default();
+        let cx = Context {
+            config: &config,
+            compositor: None,
+        };
+        let titles = |usage: &Usage, query: &str| -> Vec<String> {
+            rank_mode(0, &mut Ordered, query, usage, &cx)
+                .into_iter()
+                .map(|row| row.title)
+                .collect()
+        };
+        let mut usage = Usage::default();
+        usage.record("ordered/second", "se");
+        assert_eq!(titles(&usage, ""), ["second", "third", "first"]);
+        assert_eq!(titles(&usage, "s"), ["second", "third", "first"]);
+        // Learned for other text only: the provider's order stands.
+        assert_eq!(titles(&usage, "x"), ["third", "first", "second"]);
     }
 }
