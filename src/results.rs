@@ -111,11 +111,17 @@ pub fn rank(query: &str, index: &AppIndex, windows: &[WindowInfo], history: &His
     scored.into_iter().map(|(_, row)| row).collect()
 }
 
-/// Whether every word of `query` starts some word of `text`, ignoring case.
+/// Whether every word of `query` starts some word of `text`, ignoring case and accents.
 fn words_start_with(text: &str, query: &str) -> bool {
-    let text = text.to_lowercase();
+    let fold = |s: &str| -> String {
+        s.chars()
+            .map(nucleo_matcher::chars::normalize)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let text = fold(text);
     query.split_whitespace().all(|q| {
-        let q = q.to_lowercase();
+        let q = fold(q);
         text.split(|c: char| !c.is_alphanumeric())
             .any(|word| word.starts_with(&q))
     })
@@ -144,6 +150,7 @@ mod tests {
     fn secondary_fields_match_on_word_starts_only() {
         assert!(words_start_with("Web Browser", "bro"));
         assert!(words_start_with("Streaming/Recording Software", "rec soft"));
+        assert!(words_start_with("Éditeur de texte", "editeur"));
         assert!(!words_start_with("Remote Desktop", "tmux"));
         assert!(!words_start_with("Logitech Unifying Receiver", "fire"));
     }
