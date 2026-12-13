@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::apps;
-use crate::providers::{Context, Effect, Icon, Item, Mode, Notify, Provider};
+use crate::providers::{Context, Effect, Icon, Item, Layout, Mode, Notify, Provider};
 #[cfg(test)]
 use crate::search::Match;
 use crate::search::Matcher;
@@ -144,7 +144,11 @@ impl ExtensionProvider {
             detail: self.detail_for(&key, &item.detail),
             kind: intern(item.kind.unwrap_or_else(|| self.manifest.title.to_owned())),
             action: intern(item.action.unwrap_or_else(|| "Open".into())),
-            icon: self.icons.get(item.icon.as_deref()),
+            icon: if mode && self.manifest.layout == Layout::Grid {
+                self.icons.get_grid_thumbnail(item.icon.as_deref())
+            } else {
+                self.icons.get(item.icon.as_deref())
+            },
             preview: item.preview.map(PathBuf::from),
             alt_action: item.alt_action.map(intern),
             score,

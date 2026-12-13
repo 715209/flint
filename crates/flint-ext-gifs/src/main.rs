@@ -348,7 +348,9 @@ impl Extension for Gifs {
                 let cache_hit = cached.is_some();
                 state.generation = state.generation.wrapping_add(1);
                 state.current_key = Some(key.clone());
-                state.current_results = cached.unwrap_or_default();
+                if let Some(cached) = cached {
+                    state.current_results = cached;
+                }
                 state.current_error = None;
                 state.request_pending = false;
                 if !cache_hit {
@@ -1237,6 +1239,32 @@ mod tests {
             item.detail,
             "Set extensions.gifs.api_key in your flint config"
         );
+    }
+
+    #[test]
+    fn query_keeps_previous_results_until_an_uncached_request_finishes() {
+        let mut gifs = Gifs::default();
+        gifs.settings.api_key = Some("key".into());
+        {
+            let mut state = gifs.state.lock().unwrap();
+            state.current_key = Some("search:old".into());
+            state.current_results.push(GifEntry {
+                slug: "previous".into(),
+                title: "Previous result".into(),
+                files: FileVariants::default(),
+                icon_path: None,
+                preview_path: None,
+            });
+        }
+
+        let items = gifs.query("new query", true);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Previous result");
+
+        let state = gifs.state.lock().unwrap();
+        assert_eq!(state.current_key.as_deref(), Some("search:new query"));
+        assert!(state.request_pending);
+        assert_eq!(state.current_results[0].slug, "previous");
     }
 
     #[test]

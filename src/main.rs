@@ -4,6 +4,7 @@ mod clipboard;
 mod compositor;
 mod config;
 mod extensions;
+mod grid;
 mod history;
 mod ipc;
 mod providers;

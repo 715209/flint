@@ -28,6 +28,7 @@ use crate::apps::{self, AppIndex};
 use crate::capture::{self, Shot};
 use crate::compositor::{self, Compositor, WindowInfo};
 use crate::config::Config;
+use crate::grid::{GRID_GAP, GridMetrics, LIST_PADDING, ROW_HEIGHT, grid_metrics};
 use crate::history::History;
 use crate::ipc;
 use crate::providers::dmenu::{self, Dmenu};
@@ -39,10 +40,6 @@ use crate::theme::Palette;
 
 const INPUT_ID: &str = "query";
 const INPUT_HEIGHT: f32 = 54.0;
-const ROW_HEIGHT: f32 = 40.0;
-const LIST_PADDING: f32 = 6.0;
-const GRID_COLUMN_WIDTH: f32 = 160.0;
-const GRID_GAP: f32 = 8.0;
 const FOOTER_HEIGHT: f32 = 32.0;
 /// Transparent space around the panel that the shadow is drawn into.
 const SHADOW_MARGIN: f32 = 32.0;
@@ -1328,13 +1325,6 @@ impl Flint {
 }
 
 #[derive(Clone, Copy)]
-struct GridMetrics {
-    columns: usize,
-    visible_rows: usize,
-    cell_size: f32,
-}
-
-#[derive(Clone, Copy)]
 enum GridDirection {
     Up,
     Down,
@@ -1346,22 +1336,6 @@ struct DecodedFrames {
     frames: Vec<image::Handle>,
     delays: Vec<Duration>,
     minimum_delay: Duration,
-}
-
-fn grid_metrics(width: f32, max_results: usize) -> GridMetrics {
-    let columns = (width.max(1.0) / GRID_COLUMN_WIDTH).floor().max(1.0) as usize;
-    let content_width = (width - 2.0 * LIST_PADDING).max(1.0);
-    let cell_size =
-        ((content_width - GRID_GAP * columns.saturating_sub(1) as f32) / columns as f32).max(1.0);
-    let available_height = max_results.max(1) as f32 * ROW_HEIGHT;
-    let visible_rows = ((available_height + GRID_GAP) / (cell_size + GRID_GAP))
-        .floor()
-        .max(1.0) as usize;
-    GridMetrics {
-        columns,
-        visible_rows,
-        cell_size,
-    }
 }
 
 fn grid_move(index: usize, count: usize, columns: usize, direction: GridDirection) -> usize {
