@@ -92,6 +92,18 @@ pub struct Action {
     /// Shown to the user, e.g. "Run", "Copy result".
     pub label: &'static str,
     pub shortcut: Option<Shortcut>,
+    /// What the action needs picked before it can run, named as the empty target tile
+    /// shows it, e.g. "Workspace".
+    pub target: Option<&'static str>,
+}
+
+/// Something an action can be aimed at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// Handed back to `activate_on`.
+    pub key: String,
+    pub title: String,
+    pub detail: String,
 }
 
 impl Action {
@@ -100,7 +112,13 @@ impl Action {
             id,
             label,
             shortcut: None,
+            target: None,
         }
+    }
+
+    pub const fn target(mut self, kind: &'static str) -> Self {
+        self.target = Some(kind);
+        self
     }
 
     pub const fn shortcut(mut self, shortcut: Shortcut) -> Self {
@@ -164,6 +182,16 @@ pub trait Provider: Send {
     /// Runs `action` (an [`Action::id`] the row listed) on a row this provider produced.
     /// Must not block.
     fn activate(&mut self, key: &str, action: &str, cx: &Context) -> Effect;
+
+    /// What `action` (one with an [`Action::target`]) can be aimed at on this row.
+    fn targets(&mut self, _key: &str, _action: &str, _cx: &Context) -> Vec<Choice> {
+        Vec::new()
+    }
+
+    /// Runs `action` on a row with the picked [`Choice::key`]. Must not block.
+    fn activate_on(&mut self, key: &str, action: &str, _target: &str, cx: &Context) -> Effect {
+        self.activate(key, action, cx)
+    }
 
     /// Handles Enter when there is no row to activate.
     fn activate_empty(&mut self, _query: &str, _cx: &Context) -> Option<Effect> {

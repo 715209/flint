@@ -401,6 +401,7 @@ fn item_actions(
                     Some("delete") => Some(Shortcut::Delete),
                     _ => None,
                 },
+                target: None,
             })
             .collect();
     }

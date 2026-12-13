@@ -85,6 +85,10 @@ focused tile.
 
 Modes such as clipboard history and GIFs open with their list showing.
 
+An action that ends in "…" needs one more thing, such as the workspace to move a window to.
+Enter or Tab on it opens a third tile with the choices listed below; type to filter, Enter runs
+the action, and Escape goes back to the action.
+
 ### Pick from stdin (dmenu)
 
 Replace `dmenu` or `fuzzel --dmenu` in a script with `flint dmenu [-p TEXT]`.

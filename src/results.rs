@@ -10,6 +10,9 @@ use std::path::PathBuf;
 /// Upper bound on ranked results kept per query; the list scrolls within these.
 const MAX_RESULTS: usize = 50;
 
+/// Id of the window action that takes a workspace as its target.
+pub const MOVE_TO_WORKSPACE: &str = "move-to-workspace";
+
 #[derive(Debug, Clone)]
 pub enum Target {
     /// Index into [`AppIndex::apps`].
@@ -108,7 +111,11 @@ pub fn rank(
                     highlight,
                     detail: window.workspace.clone(),
                     kind: "Window",
-                    actions: vec![Action::new("focus", "Focus"), Action::new("close", "Close")],
+                    actions: vec![
+                        Action::new("focus", "Focus"),
+                        Action::new("close", "Close"),
+                        Action::new(MOVE_TO_WORKSPACE, "Move to Workspace…").target("Workspace"),
+                    ],
                     icon: index
                         .by_app_id(&window.app_id)
                         .and_then(|a| a.icon.clone())

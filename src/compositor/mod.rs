@@ -16,6 +16,16 @@ pub struct WindowInfo {
     pub is_focused: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceInfo {
+    /// Compositor-specific id, only meaningful to the backend that produced it.
+    pub id: u64,
+    /// Its name, or `Workspace <index>`.
+    pub label: String,
+    /// Name of the output it is on, if any.
+    pub output: String,
+}
+
 pub trait Compositor: Send + Sync {
     /// Current windows, most recently focused first. Must not block on I/O: backends keep
     /// the list current from a background thread.
@@ -26,6 +36,12 @@ pub trait Compositor: Send + Sync {
 
     /// Asks a window to close.
     fn close(&self, id: u64) -> std::io::Result<()>;
+
+    /// Workspaces a window can be moved to, in display order. May ask the compositor.
+    fn workspaces(&self) -> Vec<WorkspaceInfo>;
+
+    /// Moves a window to a workspace from [`Compositor::workspaces`].
+    fn move_to_workspace(&self, window: u64, workspace: u64) -> std::io::Result<()>;
 
     /// Name of the output that has focus, as `wl_output` reports it.
     fn focused_output(&self) -> Option<String>;
