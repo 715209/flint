@@ -1,0 +1,5 @@
+name = "bluetooth"
+title = "Bluetooth"
+exec = ["flint-ext-bluetooth"]
+mode = true
+search = true

@@ -30,6 +30,8 @@ pub struct Config {
     /// Where screenshots are saved; defaults to `Screenshots` in the pictures folder.
     pub screenshot_dir: Option<String>,
     pub extensions: ExtensionsConfig,
+    /// Clipboard history settings.
+    pub clipboard: ClipboardConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -38,6 +40,22 @@ pub struct ExtensionsConfig {
     pub disabled: Vec<String>,
     #[serde(flatten)]
     pub settings: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClipboardConfig {
+    pub enabled: bool,
+    pub max_entries: usize,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: 100,
+        }
+    }
 }
 
 impl Default for Config {
@@ -52,6 +70,7 @@ impl Default for Config {
             icon_theme: None,
             screenshot_dir: None,
             extensions: ExtensionsConfig::default(),
+            clipboard: ClipboardConfig::default(),
         }
     }
 }
