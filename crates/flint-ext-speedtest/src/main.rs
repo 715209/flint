@@ -105,7 +105,6 @@ fn metric_row(
         item.add_action(Action::new(CANCEL, "Cancel"))
     } else {
         item.add_action(Action::new(COPY, format!("Copy {title}")))
-            .add_action(Action::new("default", format!("Copy {title}")))
     }
     .kind("Speed test")
 }
