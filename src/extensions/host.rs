@@ -19,6 +19,25 @@ use super::manifest::Manifest;
 const RESTART_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// Which of an item's actions to run.
+#[derive(Debug, Clone, Copy)]
+pub enum Activation<'a> {
+    /// The item's `action`.
+    Action,
+    /// The item's `alt_action`.
+    AltAction,
+    /// One of the item's `actions`, by id.
+    Listed(&'a str),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProcessAction {
+    pub id: String,
+    pub label: String,
+    /// `"shift+enter"` or `"delete"`.
+    pub shortcut: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProcessItem {
     pub key: String,
@@ -30,6 +49,9 @@ pub struct ProcessItem {
     pub icon: Option<String>,
     pub preview: Option<String>,
     pub alt_action: Option<String>,
+    /// Replaces `action`/`alt_action` when not empty.
+    #[serde(default)]
+    pub actions: Vec<ProcessAction>,
     pub score: Option<f32>,
     #[serde(default)]
     pub confirm: bool,
@@ -256,14 +278,14 @@ impl Host {
             .changed_generation
     }
 
-    pub fn activate(&mut self, key: &str, alt: bool) -> Option<String> {
+    pub fn activate(&mut self, key: &str, activation: Activation<'_>) -> Option<String> {
         let sender = self.running.as_ref()?.sender.clone();
         let state = self.state.0.lock().expect("extension state lock poisoned");
         let done_count = state.done_count;
-        let message = if alt {
-            json!({"type": "activate", "key": key, "alt": true})
-        } else {
-            json!({"type": "activate", "key": key})
+        let message = match activation {
+            Activation::Action => json!({"type": "activate", "key": key}),
+            Activation::AltAction => json!({"type": "activate", "key": key, "alt": true}),
+            Activation::Listed(id) => json!({"type": "activate", "key": key, "action": id}),
         };
         if sender.send(message).is_err() {
             return None;
@@ -668,6 +690,7 @@ mod tests {
             icon: None,
             preview: None,
             alt_action: None,
+            actions: Vec::new(),
             score: None,
             confirm: false,
         }

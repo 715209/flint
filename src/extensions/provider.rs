@@ -4,12 +4,14 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::apps;
-use crate::providers::{Context, Effect, Icon, Item, Layout, Mode, Notify, Provider};
+use crate::providers::{
+    Action, Context, Effect, Icon, Item, Layout, Mode, Notify, Provider, Shortcut,
+};
 #[cfg(test)]
 use crate::search::Match;
 use crate::search::Matcher;
 
-use super::host::{Host, ProcessItem, Snapshot};
+use super::host::{Activation, Host, ProcessAction, ProcessItem, Snapshot};
 use super::icon_cache::IconCache;
 use super::manifest::{Command, Manifest};
 
@@ -110,10 +112,9 @@ impl ExtensionProvider {
             highlight: matched.indices,
             detail: self.detail_for(&key, &command.detail),
             kind: "Command",
-            action: "Run",
+            actions: vec![Action::new("default", "Run")],
             icon: self.icons.get(command.icon.as_deref()),
             preview: None,
-            alt_action: None,
             score: matched.score as f32,
         })
     }
@@ -143,14 +144,13 @@ impl ExtensionProvider {
             highlight,
             detail: self.detail_for(&key, &item.detail),
             kind: intern(item.kind.unwrap_or_else(|| self.manifest.title.to_owned())),
-            action: intern(item.action.unwrap_or_else(|| "Open".into())),
+            actions: item_actions(item.action, item.alt_action, item.actions),
             icon: if mode && self.manifest.layout == Layout::Grid {
                 self.icons.get_grid_thumbnail(item.icon.as_deref())
             } else {
                 self.icons.get(item.icon.as_deref())
             },
             preview: item.preview.map(PathBuf::from),
-            alt_action: item.alt_action.map(intern),
             score,
         })
     }
@@ -159,7 +159,7 @@ impl ExtensionProvider {
         if self
             .armed
             .as_ref()
-            .is_some_and(|(armed_key, _)| armed_key == key)
+            .is_some_and(|(armed, _)| armed.split(ARMED_ACTION_SEPARATOR).next() == Some(key))
         {
             CONFIRM_DETAIL.into()
         } else {
@@ -178,10 +178,9 @@ impl ExtensionProvider {
             highlight: matched.indices,
             detail: String::new(),
             kind: "Extension",
-            action: "Open",
+            actions: vec![Action::new("default", "Open")],
             icon: Icon::None,
             preview: None,
-            alt_action: None,
             score: matched.score as f32,
         })
     }
@@ -231,7 +230,7 @@ impl ExtensionProvider {
         }
     }
 
-    fn activate_item(&mut self, key: &str, alt: bool) -> Effect {
+    fn activate_item(&mut self, key: &str, action: &str) -> Effect {
         let Some(item_key) = Self::item_key_value(key) else {
             self.armed = None;
             return Effect::Hide;
@@ -245,16 +244,28 @@ impl ExtensionProvider {
             self.armed = None;
             return Effect::Hide;
         };
-        if alt && item.alt_action.is_none() {
+        let activation = if !item.actions.is_empty() {
+            Activation::Listed(action)
+        } else if action == ALT_ACTION {
+            Activation::AltAction
+        } else {
+            Activation::Action
+        };
+        let actions = item_actions(item.action, item.alt_action, item.actions);
+        if !actions.iter().any(|listed| listed.id == action) {
             return Effect::Stay;
         }
-        if self.confirmed(key, item.confirm) {
+        // Armed per action, so confirming one never runs another.
+        if self.confirmed(
+            &format!("{key}{ARMED_ACTION_SEPARATOR}{action}"),
+            item.confirm,
+        ) {
             return Effect::Stay;
         }
         match self
             .host
             .as_mut()
-            .and_then(|host| host.activate(item_key, alt))
+            .and_then(|host| host.activate(item_key, activation))
         {
             Some(effect) => {
                 let effect = self.map_effect(&effect);
@@ -344,7 +355,7 @@ impl Provider for ExtensionProvider {
             .collect()
     }
 
-    fn activate(&mut self, key: &str, _cx: &Context<'_>) -> Effect {
+    fn activate(&mut self, key: &str, action: &str, _cx: &Context<'_>) -> Effect {
         if key == MODE_KEY {
             self.armed = None;
             return Effect::Enter(self.manifest.name);
@@ -356,14 +367,7 @@ impl Provider for ExtensionProvider {
             };
             return self.activate_command(index, &command);
         }
-        self.activate_item(key, false)
-    }
-
-    fn activate_alt(&mut self, key: &str, _cx: &Context<'_>) -> Effect {
-        if Self::item_key_value(key).is_none() {
-            return Effect::Stay;
-        }
-        self.activate_item(key, true)
+        self.activate_item(key, action)
     }
 
     fn shown(&mut self) {
@@ -374,6 +378,40 @@ impl Provider for ExtensionProvider {
             host.shown();
         }
     }
+}
+
+const ARMED_ACTION_SEPARATOR: char = '\n';
+const DEFAULT_ACTION: &str = "default";
+const ALT_ACTION: &str = "alt";
+
+/// An item's actions: its `actions` list, or the older `action`/`alt_action` pair.
+fn item_actions(
+    action: Option<String>,
+    alt_action: Option<String>,
+    actions: Vec<ProcessAction>,
+) -> Vec<Action> {
+    if !actions.is_empty() {
+        return actions
+            .into_iter()
+            .map(|action| Action {
+                id: intern(action.id),
+                label: intern(action.label),
+                shortcut: match action.shortcut.as_deref() {
+                    Some("shift+enter") => Some(Shortcut::ShiftEnter),
+                    Some("delete") => Some(Shortcut::Delete),
+                    _ => None,
+                },
+            })
+            .collect();
+    }
+    let mut listed = vec![Action::new(
+        DEFAULT_ACTION,
+        intern(action.unwrap_or_else(|| "Open".into())),
+    )];
+    if let Some(label) = alt_action {
+        listed.push(Action::new(ALT_ACTION, intern(label)).shortcut(Shortcut::ShiftEnter));
+    }
+    listed
 }
 
 fn intern(value: String) -> &'static str {
@@ -443,6 +481,45 @@ mod tests {
     }
 
     #[test]
+    fn actions_come_from_the_list_or_the_older_pair() {
+        let legacy = item_actions(
+            Some("Copy link".into()),
+            Some("Copy GIF".into()),
+            Vec::new(),
+        );
+        assert_eq!(
+            legacy,
+            [
+                Action::new("default", "Copy link"),
+                Action::new("alt", "Copy GIF").shortcut(Shortcut::ShiftEnter),
+            ]
+        );
+        let listed = item_actions(
+            Some("ignored".into()),
+            None,
+            vec![
+                ProcessAction {
+                    id: "toggle".into(),
+                    label: "Disconnect".into(),
+                    shortcut: None,
+                },
+                ProcessAction {
+                    id: "forget".into(),
+                    label: "Forget".into(),
+                    shortcut: Some("delete".into()),
+                },
+            ],
+        );
+        assert_eq!(
+            listed,
+            [
+                Action::new("toggle", "Disconnect"),
+                Action::new("forget", "Forget").shortcut(Shortcut::Delete),
+            ]
+        );
+    }
+
+    #[test]
     fn interner_reuses_the_same_static_string() {
         let first = intern("extension-kind-test".into());
         let second = intern(String::from("extension-kind-test"));
@@ -500,25 +577,43 @@ mod tests {
             ExtensionProvider::new(test_manifest(vec![command(true)]), notify, icons);
         let key = ExtensionProvider::command_key(0);
 
-        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        assert!(matches!(
+            provider.activate(&key, "default", &context),
+            Effect::Stay
+        ));
         assert_eq!(
             provider.search("Danger", &context)[0].detail,
             CONFIRM_DETAIL
         );
-        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        assert!(matches!(
+            provider.activate(&key, "default", &context),
+            Effect::Stay
+        ));
         provider.armed = Some((key.clone(), Instant::now() - Duration::from_millis(300)));
-        assert!(matches!(provider.activate(&key, &context), Effect::Hide));
+        assert!(matches!(
+            provider.activate(&key, "default", &context),
+            Effect::Hide
+        ));
         assert!(provider.armed.is_none());
 
-        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        assert!(matches!(
+            provider.activate(&key, "default", &context),
+            Effect::Stay
+        ));
         provider.search("different", &context);
         assert!(provider.armed.is_none());
-        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        assert!(matches!(
+            provider.activate(&key, "default", &context),
+            Effect::Stay
+        ));
         provider.shown();
         assert!(provider.armed.is_none());
-        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
         assert!(matches!(
-            provider.activate(MODE_KEY, &context),
+            provider.activate(&key, "default", &context),
+            Effect::Stay
+        ));
+        assert!(matches!(
+            provider.activate(MODE_KEY, "default", &context),
             Effect::Enter("test")
         ));
         assert!(provider.armed.is_none());
@@ -556,9 +651,10 @@ mod tests {
                     detail: String::new(),
                     kind: None,
                     action: None,
+                    alt_action: None,
+                    actions: Vec::new(),
                     icon: None,
                     preview: None,
-                    alt_action: None,
                     score: None,
                     confirm: false,
                 },
@@ -568,7 +664,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row.kind, "Test");
-        assert_eq!(row.action, "Open");
+        assert_eq!(row.actions[0].label, "Open");
         assert!(!row.highlight.is_empty());
 
         let mut matcher = Matcher::new("unmatched");
@@ -581,9 +677,10 @@ mod tests {
                         detail: String::new(),
                         kind: None,
                         action: None,
+                        alt_action: None,
+                        actions: Vec::new(),
                         icon: None,
                         preview: None,
-                        alt_action: None,
                         score: None,
                         confirm: false,
                     },
@@ -604,9 +701,10 @@ mod tests {
                         detail: String::new(),
                         kind: None,
                         action: None,
+                        alt_action: None,
+                        actions: Vec::new(),
                         icon: None,
                         preview: None,
-                        alt_action: None,
                         score: Some(100.0),
                         confirm: false,
                     },
@@ -672,7 +770,11 @@ mod tests {
         provider.search("hello", &context);
         assert_eq!(provider.host.as_ref().unwrap().latest_id(), 1);
         assert!(matches!(
-            provider.activate(&ExtensionProvider::item_key("hello-result"), &context),
+            provider.activate(
+                &ExtensionProvider::item_key("hello-result"),
+                "default",
+                &context
+            ),
             Effect::Stay
         ));
         assert!(provider.last_sent.is_none());

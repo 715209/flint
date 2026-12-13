@@ -55,6 +55,12 @@ impl Compositor for Niri {
         reply.map(drop).map_err(io::Error::other)
     }
 
+    fn close(&self, id: u64) -> io::Result<()> {
+        let mut socket = Socket::connect_to(&self.socket_path)?;
+        let reply = socket.send(Request::Action(Action::CloseWindow { id: Some(id) }))?;
+        reply.map(drop).map_err(io::Error::other)
+    }
+
     fn focused_output(&self) -> Option<String> {
         let mut socket = Socket::connect_to(&self.socket_path).ok()?;
         match socket.send(Request::FocusedOutput) {

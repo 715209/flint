@@ -3,7 +3,7 @@ use iced::widget::svg;
 use crate::screenshot::Kind;
 use crate::search::Matcher;
 
-use super::{Context, Effect, Icon, Item, Provider};
+use super::{Action, Context, Effect, Icon, Item, Provider};
 
 pub struct Screenshots;
 
@@ -23,19 +23,18 @@ impl Provider for Screenshots {
                     highlight: matched.indices,
                     detail: kind.detail().into(),
                     kind: "Command",
-                    action: "Run",
+                    actions: vec![Action::new("default", "Run")],
                     icon: Icon::Symbol(svg::Handle::from_memory(
                         include_bytes!("../../assets/icons/region.svg").as_slice(),
                     )),
                     preview: None,
-                    alt_action: None,
                     score: matched.score as f32,
                 })
             })
             .collect()
     }
 
-    fn activate(&mut self, key: &str, _cx: &Context) -> Effect {
+    fn activate(&mut self, key: &str, _action: &str, _cx: &Context) -> Effect {
         Kind::parse(key).map_or(Effect::Hide, Effect::Screenshot)
     }
 }

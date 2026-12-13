@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use iced::widget::svg;
 
-use super::{Context, Effect, Icon, Item, Provider};
+use super::{Action, Context, Effect, Icon, Item, Provider};
 
 const EVAL_TIMEOUT: Duration = Duration::from_millis(20);
 const OPERATORS: [char; 12] = ['+', '-', '−', '*', '/', '^', '%', '(', ')', '!', '×', '÷'];
@@ -57,17 +57,16 @@ impl Provider for Calculator {
             highlight: Vec::new(),
             detail: format!("= {query}"),
             kind: "Calculator",
-            action: "Copy result",
+            actions: vec![Action::new("default", "Copy result")],
             icon: Icon::Symbol(svg::Handle::from_memory(
                 include_bytes!("../../assets/icons/calc.svg").as_slice(),
             )),
             preview: None,
-            alt_action: None,
             score: f32::MAX,
         }]
     }
 
-    fn activate(&mut self, key: &str, _cx: &Context) -> Effect {
+    fn activate(&mut self, key: &str, _action: &str, _cx: &Context) -> Effect {
         crate::clipboard::copy_text(key.to_owned(), false);
         Effect::Hide
     }
@@ -224,7 +223,7 @@ mod tests {
         assert_eq!(items[0].key, "2964");
         assert_eq!(items[0].detail, "= 1920*1.5+84");
         assert_eq!(items[0].kind, "Calculator");
-        assert_eq!(items[0].action, "Copy result");
+        assert_eq!(items[0].actions[0].label, "Copy result");
         assert_eq!(items[0].score, f32::MAX);
 
         assert!(calc.search("firefox", &cx).is_empty());

@@ -32,7 +32,7 @@ use crate::grid::{GRID_GAP, GridMetrics, LIST_PADDING, ROW_HEIGHT, grid_metrics}
 use crate::history::History;
 use crate::ipc;
 use crate::providers::dmenu::{self, Dmenu};
-use crate::providers::{self, Context, Effect, Icon, Layout, Notify, Provider};
+use crate::providers::{self, Context, Effect, Icon, Layout, Notify, Provider, Shortcut};
 use crate::results::{self, Row, Target};
 use crate::screenshot::{self, Kind};
 use crate::selector::{self, Selector};
@@ -93,9 +93,8 @@ enum Message {
     Query(String),
     Move(Movement),
     Select(usize),
-    Activate,
-    ActivateAlt,
-    Remove,
+    /// Runs the selected row's action with this shortcut, or its first action.
+    Activate(Option<Shortcut>),
     Hide,
     LeaveMode,
     WindowOpened,
@@ -428,17 +427,10 @@ impl Flint {
             }
             Message::Select(i) => {
                 self.selected = i;
-                self.activate()
+                self.activate(None)
             }
-            Message::Activate if self.selector.is_none() => self.activate(),
-            Message::Activate => Task::none(),
-            Message::ActivateAlt if self.selector.is_none() => self.activate_alt(),
-            Message::ActivateAlt => Task::none(),
-            Message::Remove if self.selector.is_none() => {
-                self.remove_selected();
-                Task::none()
-            }
-            Message::Remove => Task::none(),
+            Message::Activate(shortcut) if self.selector.is_none() => self.activate(shortcut),
+            Message::Activate(_) => Task::none(),
             Message::Hide => self.hide(),
             Message::WindowOpened => operation::focus(INPUT_ID),
             Message::WindowClosed(id) => {
@@ -695,8 +687,11 @@ impl Flint {
         open
     }
 
-    fn activate(&mut self) -> Task<Message> {
-        let Some(target) = self.rows.get(self.selected).map(|row| row.target.clone()) else {
+    fn activate(&mut self, shortcut: Option<Shortcut>) -> Task<Message> {
+        let Some(row) = self.rows.get(self.selected) else {
+            if shortcut.is_some() {
+                return Task::none();
+            }
             let cx = Context {
                 config: &self.config,
                 compositor: self.compositor.as_ref(),
@@ -707,7 +702,14 @@ impl Flint {
                 .and_then(|provider| provider.activate_empty(&self.query, &cx));
             return effect.map_or_else(Task::none, |effect| self.apply_effect(effect));
         };
-        match target {
+        let action = match shortcut {
+            None => row.actions.first(),
+            Some(_) => row.actions.iter().find(|a| a.shortcut == shortcut),
+        };
+        let Some(action) = action.map(|action| action.id) else {
+            return Task::none();
+        };
+        match row.target.clone() {
             Target::App(i) => {
                 let app = &self.index.apps[i];
                 match apps::launch(app, &self.config) {
@@ -716,10 +718,14 @@ impl Flint {
                 }
             }
             Target::Window(id) => {
-                if let Some(compositor) = &self.compositor
-                    && let Err(e) = compositor.focus(id)
-                {
-                    eprintln!("flint: failed to focus window {id}: {e}");
+                if let Some(compositor) = &self.compositor {
+                    let result = match action {
+                        "close" => compositor.close(id),
+                        _ => compositor.focus(id),
+                    };
+                    if let Err(e) = result {
+                        eprintln!("flint: failed to {action} window {id}: {e}");
+                    }
                 }
             }
             Target::Provider { provider, key } => {
@@ -730,47 +736,11 @@ impl Flint {
                 let Some(provider) = self.providers.get_mut(provider) else {
                     return Task::none();
                 };
-                let effect = provider.activate(&key, &cx);
+                let effect = provider.activate(&key, action, &cx);
                 return self.apply_effect(effect);
             }
         }
         self.hide()
-    }
-
-    fn activate_alt(&mut self) -> Task<Message> {
-        let Some(row) = self.rows.get(self.selected) else {
-            return Task::none();
-        };
-        if row.alt_action.is_none() {
-            return Task::none();
-        }
-        let Target::Provider { provider, key } = row.target.clone() else {
-            return Task::none();
-        };
-        let cx = Context {
-            config: &self.config,
-            compositor: self.compositor.as_ref(),
-        };
-        let Some(provider) = self.providers.get_mut(provider) else {
-            return Task::none();
-        };
-        let effect = provider.activate_alt(&key, &cx);
-        self.apply_effect(effect)
-    }
-
-    fn remove_selected(&mut self) {
-        let Some(Target::Provider { provider, key }) =
-            self.rows.get(self.selected).map(|row| row.target.clone())
-        else {
-            return;
-        };
-        if self
-            .providers
-            .get_mut(provider)
-            .is_some_and(|provider| provider.remove(&key))
-        {
-            self.refresh();
-        }
     }
 
     fn apply_effect(&mut self, effect: Effect) -> Task<Message> {
@@ -1076,17 +1046,8 @@ impl Flint {
                     "Open"
                 }
             },
-            |row| row.action,
+            |row| row.actions.first().map_or("Open", |action| action.label),
         );
-        let can_remove = self.rows.get(self.selected).is_some_and(|row| {
-            if let Target::Provider { provider, key } = &row.target {
-                self.providers
-                    .get(*provider)
-                    .is_some_and(|provider| provider.can_remove(key))
-            } else {
-                false
-            }
-        });
         let mut footer_hints = if layout == Layout::Grid {
             let selected = self.rows.get(self.selected);
             let mut hints = row![
@@ -1108,11 +1069,14 @@ impl Flint {
         } else {
             row![Space::new().width(Length::Fill)]
         };
-        if can_remove {
-            footer_hints = footer_hints.push(self.hint("Del", "Remove", p));
-        }
-        if let Some(alt_action) = self.rows.get(self.selected).and_then(|row| row.alt_action) {
-            footer_hints = footer_hints.push(self.hint("⇧↵", alt_action, p));
+        for (shortcut, label) in self
+            .rows
+            .get(self.selected)
+            .into_iter()
+            .flat_map(|row| &row.actions)
+            .filter_map(|action| Some((action.shortcut?, action.label)))
+        {
+            footer_hints = footer_hints.push(self.hint(shortcut.label(), label, p));
         }
         let footer = container(
             footer_hints
@@ -1524,10 +1488,12 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
     };
     match key.as_ref() {
         keyboard::Key::Named(Named::Enter) if !repeat && modifiers.shift() => {
-            Some(Message::ActivateAlt)
+            Some(Message::Activate(Some(Shortcut::ShiftEnter)))
         }
-        keyboard::Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
-        keyboard::Key::Named(Named::Delete) if !repeat => Some(Message::Remove),
+        keyboard::Key::Named(Named::Enter) if !repeat => Some(Message::Activate(None)),
+        keyboard::Key::Named(Named::Delete) if !repeat => {
+            Some(Message::Activate(Some(Shortcut::Delete)))
+        }
         keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
         keyboard::Key::Named(Named::Backspace) => Some(Message::LeaveMode),
         keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(Movement::Down)),
@@ -1638,7 +1604,7 @@ mod tests {
     fn repeated_enter_does_not_activate() {
         assert!(matches!(
             on_key(enter_event(false)),
-            Some(Message::Activate)
+            Some(Message::Activate(None))
         ));
         assert!(on_key(enter_event(true)).is_none());
     }
@@ -1647,14 +1613,17 @@ mod tests {
     fn shift_enter_activates_alt_once() {
         assert!(matches!(
             on_key(enter_event_with(false, keyboard::Modifiers::SHIFT)),
-            Some(Message::ActivateAlt)
+            Some(Message::Activate(Some(Shortcut::ShiftEnter)))
         ));
         assert!(on_key(enter_event_with(true, keyboard::Modifiers::SHIFT)).is_none());
     }
 
     #[test]
     fn delete_removes_once_per_key_press() {
-        assert!(matches!(on_key(delete_event(false)), Some(Message::Remove)));
+        assert!(matches!(
+            on_key(delete_event(false)),
+            Some(Message::Activate(Some(Shortcut::Delete)))
+        ));
         assert!(on_key(delete_event(true)).is_none());
     }
 
