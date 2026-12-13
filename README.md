@@ -84,6 +84,15 @@ flint reads `~/.config/flint/config.toml` each time it is shown. See
 See the [extension guide](docs/extensions.md) for the manifest, JSON-lines protocol, and
 Python helper.
 
+### Bluetooth
+
+Open Bluetooth mode with `flint show bluetooth` or by selecting **Bluetooth** in
+main search. Toggle the adapter's power, or connect and disconnect paired devices.
+You can also search for a paired device by name directly from main search. Connected
+devices show their battery level when BlueZ reports it.
+
+Requires BlueZ and `busctl` on the system. There are no `[extensions.bluetooth]` settings.
+
 ## Development
 
 ```sh

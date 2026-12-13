@@ -1,0 +1,5 @@
+name = "bluetooth"
+title = "Bluetooth"
+exec = ["python3", "main.py"]
+mode = true
+search = true
