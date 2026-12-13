@@ -937,13 +937,16 @@ impl Flint {
                 let Some(provider) = self.providers.get_mut(provider) else {
                     return Task::none();
                 };
-                if learn && provider.learns() {
+                let learns = learn && provider.learns();
+                let effect = provider.activate(&key, action, &cx);
+                if learns {
                     self.usage.record(&row_id, &self.query);
-                    if picked {
+                    // An action that keeps the launcher open works on the row in place
+                    // (toggle, confirm, remove); only one that finishes becomes Enter.
+                    if picked && matches!(effect, Effect::Hide) {
                         self.usage.choose(&row_id, action);
                     }
                 }
-                let effect = provider.activate(&key, action, &cx);
                 return self.apply_effect(effect);
             }
         }
@@ -988,11 +991,14 @@ impl Flint {
                 let Some(provider) = self.providers.get_mut(provider) else {
                     return Task::none();
                 };
-                if provider.learns() {
-                    self.usage.record(&row.id, &self.query);
-                    self.usage.choose(&row.id, action);
-                }
+                let (learns, row_id) = (provider.learns(), row.id.clone());
                 let effect = provider.activate_on(&key, action, &target, &cx);
+                if learns {
+                    self.usage.record(&row_id, &self.query);
+                    if matches!(effect, Effect::Hide) {
+                        self.usage.choose(&row_id, action);
+                    }
+                }
                 self.apply_effect(effect)
             }
         }

@@ -129,7 +129,8 @@ a week.
   `s` or `st` leads with Steam.
 - Extension results you run often move up, in the main search and inside their mode.
 - Enter runs the action you picked last time for that result. Pick another one from the
-  action list to change it.
+  action list to change it. Only actions that close the launcher are remembered, so a
+  toggle or a removal never becomes what Enter does.
 
 Clipboard entries, calculator results and dmenu lines are never recorded. The rest is kept
 in `~/.local/state/flint` (`history.json`, `usage.json`, `picks.json`, `actions.json`,
