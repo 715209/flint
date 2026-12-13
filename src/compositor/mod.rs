@@ -24,6 +24,9 @@ pub trait Compositor: Send + Sync {
     /// Focuses a window, switching workspace if needed.
     fn focus(&self, id: u64) -> std::io::Result<()>;
 
+    /// Asks a window to close.
+    fn close(&self, id: u64) -> std::io::Result<()>;
+
     /// Name of the output that has focus, as `wl_output` reports it.
     fn focused_output(&self) -> Option<String>;
 

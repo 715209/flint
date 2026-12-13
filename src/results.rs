@@ -3,7 +3,7 @@
 use crate::apps::AppIndex;
 use crate::compositor::WindowInfo;
 use crate::history::History;
-use crate::providers::{Context, Icon, Item, Provider};
+use crate::providers::{Action, Context, Icon, Item, Provider};
 use crate::search::Matcher;
 use std::path::PathBuf;
 
@@ -29,10 +29,10 @@ pub struct Row {
     pub highlight: Vec<u32>,
     pub detail: String,
     pub kind: &'static str,
-    pub action: &'static str,
+    /// The first runs on Enter; never empty.
+    pub actions: Vec<Action>,
     pub icon: Icon,
     pub preview: Option<PathBuf>,
-    pub alt_action: Option<&'static str>,
 }
 
 pub fn rank(
@@ -108,13 +108,12 @@ pub fn rank(
                     highlight,
                     detail: window.workspace.clone(),
                     kind: "Window",
-                    action: "Focus",
+                    actions: vec![Action::new("focus", "Focus"), Action::new("close", "Close")],
                     icon: index
                         .by_app_id(&window.app_id)
                         .and_then(|a| a.icon.clone())
                         .map_or(Icon::None, Icon::Image),
                     preview: None,
-                    alt_action: None,
                 },
             ));
         }
@@ -148,10 +147,9 @@ fn provider_row(provider: usize, item: Item) -> Row {
         highlight: item.highlight,
         detail: item.detail,
         kind: item.kind,
-        action: item.action,
+        actions: item.actions,
         icon: item.icon,
         preview: item.preview,
-        alt_action: item.alt_action,
     }
 }
 
@@ -183,10 +181,9 @@ fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
             .or_else(|| app.comment.clone())
             .unwrap_or_default(),
         kind: "Application",
-        action: "Open",
+        actions: vec![Action::new("open", "Open")],
         icon: app.icon.clone().map_or(Icon::None, Icon::Image),
         preview: None,
-        alt_action: None,
     }
 }
 

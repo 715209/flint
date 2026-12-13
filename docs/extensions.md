@@ -84,6 +84,7 @@ Extensions must exit when stdin closes.
 {"type":"query","id":7,"query":"air","mode":false}
 {"type":"activate","key":"dev_08_FF_44_51_9A_65"}
 {"type":"activate","key":"dev_08_FF_44_51_9A_65","alt":true}
+{"type":"activate","key":"dev_08_FF_44_51_9A_65","action":"forget"}
 {"type":"shown"}
 ```
 
@@ -94,7 +95,7 @@ Extensions must exit when stdin closes.
   as soon as they arrive.
 - `activate` is sent when the user presses Enter on one of the extension's rows. When the
   selected item has `alt_action`, Shift+Enter sends `"alt": true`; otherwise Shift+Enter
-  does nothing.
+  does nothing. When the item lists `actions`, `"action"` carries the id of the one to run.
 - `shown` is sent each time the launcher opens. Use it to refresh cached state.
 
 flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends the bundled
@@ -134,6 +135,10 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
   "icon": "audio-headphones",
   "preview": "/home/user/.cache/flint/gifs/hello-sm.webp",
   "alt_action": "Copy GIF",
+  "actions": [
+    {"id": "toggle", "label": "Disconnect"},
+    {"id": "forget", "label": "Forget", "shortcut": "delete"}
+  ],
   "score": 150,
   "confirm": false
 }
@@ -147,6 +152,9 @@ Only `key` and `title` are required.
 - `preview`: an absolute path to an animated GIF or WebP used as a selected grid-cell preview.
 - `alt_action`: a footer label for Shift+Enter. The extension handles this activation through
   `activate_alt`; its default effect is to stay.
+- `actions`: everything the item can do. The first runs on Enter. `shortcut` is optional and
+  is `"shift+enter"` or `"delete"`. When present, `actions` replaces `action` and
+  `alt_action`. The Rust helper passes these to `run_action`.
 - `score`: main search only. When omitted, flint fuzzy-matches `title` against the query
   and drops the item if it does not match, so a fixed list can be returned unchanged for
   every query. When present it is used as is; a good fuzzy match of a short word scores

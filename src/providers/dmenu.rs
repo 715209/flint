@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::ipc::DmenuSession;
 use crate::search::Matcher;
 
-use super::{Context, Effect, Icon, Item, Layout, MAX_MODE_ROWS, Mode, Provider};
+use super::{Action, Context, Effect, Icon, Item, Layout, MAX_MODE_ROWS, Mode, Provider};
 
 pub const NAME: &str = "dmenu";
 const MAX_PROMPT_CHARS: usize = 32;
@@ -99,7 +99,7 @@ impl Provider for Dmenu {
             .collect()
     }
 
-    fn activate(&mut self, key: &str, _cx: &Context) -> Effect {
+    fn activate(&mut self, key: &str, _action: &str, _cx: &Context) -> Effect {
         self.finish(|session| {
             session
                 .request
@@ -123,10 +123,9 @@ fn item(index: usize, line: &str, highlight: Vec<u32>) -> Item {
         highlight,
         detail: String::new(),
         kind: "",
-        action: "Select",
+        actions: vec![Action::new("default", "Select")],
         icon: Icon::None,
         preview: None,
-        alt_action: None,
         score: 0.0,
     }
 }
@@ -205,7 +204,10 @@ mod tests {
             compositor: None,
         };
         let rows = dmenu.list("", &cx);
-        assert!(matches!(dmenu.activate(&rows[0].key, &cx), Effect::Hide));
+        assert!(matches!(
+            dmenu.activate(&rows[0].key, "default", &cx),
+            Effect::Hide
+        ));
         assert_eq!(second_answer.try_recv().unwrap().as_deref(), Some("new"));
     }
 

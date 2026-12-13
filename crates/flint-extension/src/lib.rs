@@ -13,6 +13,39 @@ use serde_json::json;
 
 pub use serde_json::Value;
 
+/// A key that runs an action directly, without picking it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Shortcut {
+    #[serde(rename = "shift+enter")]
+    ShiftEnter,
+    #[serde(rename = "delete")]
+    Delete,
+}
+
+/// One thing an item can do. Flint hands `id` back to [`Extension::run_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Action {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<Shortcut>,
+}
+
+impl Action {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            shortcut: None,
+        }
+    }
+
+    pub fn shortcut(mut self, shortcut: Shortcut) -> Self {
+        self.shortcut = Some(shortcut);
+        self
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Item {
     pub key: String,
@@ -29,6 +62,10 @@ pub struct Item {
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alt_action: Option<String>,
+    /// Everything the item can do; the first runs on Enter. When not empty it replaces
+    /// `action` and `alt_action`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -71,6 +108,12 @@ impl Item {
 
     pub fn alt_action(mut self, alt_action: impl Into<String>) -> Self {
         self.alt_action = Some(alt_action.into());
+        self
+    }
+
+    /// Adds an action. The first one added runs on Enter.
+    pub fn add_action(mut self, action: Action) -> Self {
+        self.actions.push(action);
         self
     }
 
@@ -142,6 +185,10 @@ pub trait Extension: Send + 'static {
     fn activate_alt(&mut self, _key: &str) -> Effect {
         Effect::Stay
     }
+    /// Runs one of an item's `actions`, by its id.
+    fn run_action(&mut self, _key: &str, _action: &str) -> Effect {
+        Effect::Stay
+    }
     fn shown(&mut self) {}
 }
 
@@ -185,8 +232,16 @@ pub fn run_with<E: Extension>(
 
 enum Message {
     Init(Value),
-    Query { id: u64, query: String, mode: bool },
-    Activate { key: String, alt: bool },
+    Query {
+        id: u64,
+        query: String,
+        mode: bool,
+    },
+    Activate {
+        key: String,
+        alt: bool,
+        action: Option<String>,
+    },
     Shown,
 }
 
@@ -247,6 +302,10 @@ fn parse_message(line: &str) -> Option<Message> {
                 .unwrap_or_default()
                 .to_owned(),
             alt: value.get("alt").and_then(Value::as_bool).unwrap_or(false),
+            action: value
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         }),
         "shown" => Some(Message::Shown),
         _ => {
@@ -267,12 +326,13 @@ fn dispatch<E: Extension>(ext: &mut E, handle: &Handle, message: Message) {
                 "items": items,
             }));
         }
-        Message::Activate { key, alt } => {
-            let effect = match if alt {
-                ext.activate_alt(&key)
-            } else {
-                ext.activate(&key)
-            } {
+        Message::Activate { key, alt, action } => {
+            let effect = match action.as_deref() {
+                _ if alt => ext.activate_alt(&key),
+                Some(action) => ext.run_action(&key, action),
+                None => ext.activate(&key),
+            };
+            let effect = match effect {
                 Effect::Hide => "hide",
                 Effect::Stay => "stay",
                 Effect::Enter => "enter",
@@ -354,6 +414,14 @@ mod tests {
                 .unwrap()
                 .push(format!("activate-alt:{key}"));
             Effect::Stay
+        }
+
+        fn run_action(&mut self, key: &str, action: &str) -> Effect {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("action:{key}:{action}"));
+            Effect::Hide
         }
 
         fn shown(&mut self) {
@@ -506,6 +574,37 @@ mod tests {
 
         assert_eq!(*events.lock().unwrap(), ["activate-alt:copy"]);
         assert_eq!(output(&writer), [json!({"type":"done","effect":"stay"})]);
+    }
+
+    #[test]
+    fn named_action_dispatches_to_run_action() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = SharedWriter::default();
+        run_with(
+            EventExtension {
+                events: events.clone(),
+                eof: None,
+            },
+            input("{\"type\":\"activate\",\"key\":\"gif\",\"action\":\"copy-file\"}\n"),
+            writer.clone(),
+        );
+
+        assert_eq!(*events.lock().unwrap(), ["action:gif:copy-file"]);
+        assert_eq!(output(&writer), [json!({"type":"done","effect":"hide"})]);
+    }
+
+    #[test]
+    fn actions_serialize_with_shortcuts() {
+        let item = Item::new("gif", "Cat")
+            .add_action(Action::new("copy-link", "Copy link"))
+            .add_action(Action::new("copy-file", "Copy GIF").shortcut(Shortcut::ShiftEnter));
+        assert_eq!(
+            serde_json::to_value(item).unwrap()["actions"],
+            json!([
+                {"id": "copy-link", "label": "Copy link"},
+                {"id": "copy-file", "label": "Copy GIF", "shortcut": "shift+enter"},
+            ])
+        );
     }
 
     struct HandleExtension;

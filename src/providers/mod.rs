@@ -59,14 +59,54 @@ pub struct Item {
     pub detail: String,
     /// Right-hand label, e.g. "Command".
     pub kind: &'static str,
-    /// Footer label for Enter, e.g. "Run", "Copy result".
-    pub action: &'static str,
+    /// What the row can do. The first runs on Enter; never empty.
+    pub actions: Vec<Action>,
     pub icon: Icon,
     pub preview: Option<std::path::PathBuf>,
-    pub alt_action: Option<&'static str>,
     /// Ranking against apps/windows in the main search (nucleo scores). Ignored
     /// in a mode, where `list` order is kept.
     pub score: f32,
+}
+
+/// A key that runs an action directly, without picking it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    ShiftEnter,
+    Delete,
+}
+
+impl Shortcut {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShiftEnter => "⇧↵",
+            Self::Delete => "Del",
+        }
+    }
+}
+
+/// One thing a row can do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Action {
+    /// Provider-defined; handed back to `activate`.
+    pub id: &'static str,
+    /// Shown to the user, e.g. "Run", "Copy result".
+    pub label: &'static str,
+    pub shortcut: Option<Shortcut>,
+}
+
+impl Action {
+    pub const fn new(id: &'static str, label: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            shortcut: None,
+        }
+    }
+
+    pub const fn shortcut(mut self, shortcut: Shortcut) -> Self {
+        self.shortcut = Some(shortcut);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -121,23 +161,9 @@ pub trait Provider: Send {
         Vec::new()
     }
 
-    /// Runs a row this provider produced.
-    fn activate(&mut self, key: &str, cx: &Context) -> Effect;
-
-    /// Handles Shift+Enter for a row with an alternate action.
-    fn activate_alt(&mut self, _key: &str, _cx: &Context) -> Effect {
-        Effect::Stay
-    }
-
-    /// Whether `remove` can delete this row (shows the Del hint).
-    fn can_remove(&self, _key: &str) -> bool {
-        false
-    }
-
-    /// Deletes a row this provider produced. Returns true if something was removed. Must not block.
-    fn remove(&mut self, _key: &str) -> bool {
-        false
-    }
+    /// Runs `action` (an [`Action::id`] the row listed) on a row this provider produced.
+    /// Must not block.
+    fn activate(&mut self, key: &str, action: &str, cx: &Context) -> Effect;
 
     /// Handles Enter when there is no row to activate.
     fn activate_empty(&mut self, _query: &str, _cx: &Context) -> Option<Effect> {
@@ -179,10 +205,9 @@ pub fn rank_mode(
             highlight: item.highlight,
             detail: item.detail,
             kind: item.kind,
-            action: item.action,
+            actions: item.actions,
             icon: item.icon,
             preview: item.preview,
-            alt_action: item.alt_action,
         })
         .collect()
 }
@@ -212,16 +237,15 @@ mod tests {
                     highlight: Vec::new(),
                     detail: String::new(),
                     kind: "Test",
-                    action: "Run",
+                    actions: vec![Action::new("default", "Run")],
                     icon: Icon::None,
                     preview: None,
-                    alt_action: None,
                     score: 0.0,
                 })
                 .collect()
         }
 
-        fn activate(&mut self, _key: &str, _cx: &Context) -> Effect {
+        fn activate(&mut self, _key: &str, _action: &str, _cx: &Context) -> Effect {
             Effect::Hide
         }
     }

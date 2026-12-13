@@ -30,7 +30,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
 use crate::config::Config;
 use crate::search::Matcher;
 
-use super::{Context, Effect, Icon, Item, Layout, Mode, Notify, Provider};
+use super::{Action, Context, Effect, Icon, Item, Layout, Mode, Notify, Provider, Shortcut};
 
 const PASSWORD_MANAGER_HINT: &str = "x-kde-passwordManagerHint";
 const MIME_PNG: &str = "image/png";
@@ -396,10 +396,9 @@ impl Provider for ClipboardHistory {
             highlight: matched.indices,
             detail: "Browse recent clipboard entries".into(),
             kind: "Command",
-            action: "Open",
+            actions: vec![Action::new("default", "Open")],
             icon: Icon::Symbol(self.icon.clone()),
             preview: None,
-            alt_action: None,
             score: matched.score as f32,
         }]
     }
@@ -464,19 +463,25 @@ impl Provider for ClipboardHistory {
                     highlight,
                     detail,
                     kind: "",
-                    action: "Copy",
+                    actions: vec![
+                        Action::new("copy", "Copy"),
+                        Action::new("delete", "Delete").shortcut(Shortcut::Delete),
+                    ],
                     icon,
                     preview: None,
-                    alt_action: None,
                     score: 0.0,
                 })
             })
             .collect()
     }
 
-    fn activate(&mut self, key: &str, _cx: &Context) -> Effect {
+    fn activate(&mut self, key: &str, action: &str, _cx: &Context) -> Effect {
         if key == "open" {
             return Effect::Enter("clipboard");
+        }
+        if action == "delete" {
+            self.remove(key);
+            return Effect::Stay;
         }
         let Ok(id) = key.parse::<u64>() else {
             return Effect::Hide;
@@ -509,11 +514,9 @@ impl Provider for ClipboardHistory {
         }
         Effect::Hide
     }
+}
 
-    fn can_remove(&self, key: &str) -> bool {
-        key.parse::<u64>().is_ok()
-    }
-
+impl ClipboardHistory {
     fn remove(&mut self, key: &str) -> bool {
         let Ok(id) = key.parse::<u64>() else {
             return false;
@@ -1400,7 +1403,7 @@ mod tests {
         assert_eq!(main_search.len(), 1);
         assert_eq!(main_search[0].title, "Clipboard history");
         assert_eq!(main_search[0].kind, "Command");
-        assert_eq!(main_search[0].action, "Open");
+        assert_eq!(main_search[0].actions[0].label, "Open");
 
         // Lowering max_entries prunes existing entries immediately and persists off-thread.
         let mut smaller_config = Config::default();
@@ -1428,23 +1431,6 @@ mod tests {
         assert!(provider.mode().is_none());
 
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn can_remove_accepts_entry_keys_but_not_open_command() {
-        let provider = ClipboardHistory {
-            enabled: Arc::new(AtomicBool::new(true)),
-            watcher_started: true,
-            notify: Notify::new(),
-            store: Arc::new(Mutex::new(Store::load(None))),
-            max_entries: Arc::new(AtomicUsize::new(10)),
-            icon: svg::Handle::from_memory(
-                include_bytes!("../../assets/icons/clipboard.svg").as_slice(),
-            ),
-        };
-
-        assert!(!provider.can_remove("open"));
-        assert!(provider.can_remove("3"));
     }
 
     #[test]

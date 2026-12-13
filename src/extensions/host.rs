@@ -20,6 +20,14 @@ const RESTART_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ProcessAction {
+    pub id: String,
+    pub label: String,
+    /// `"shift+enter"` or `"delete"`.
+    pub shortcut: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ProcessItem {
     pub key: String,
     pub title: String,
@@ -30,6 +38,9 @@ pub struct ProcessItem {
     pub icon: Option<String>,
     pub preview: Option<String>,
     pub alt_action: Option<String>,
+    /// Replaces `action`/`alt_action` when not empty.
+    #[serde(default)]
+    pub actions: Vec<ProcessAction>,
     pub score: Option<f32>,
     #[serde(default)]
     pub confirm: bool,
@@ -256,14 +267,17 @@ impl Host {
             .changed_generation
     }
 
-    pub fn activate(&mut self, key: &str, alt: bool) -> Option<String> {
+    /// `action` is `None` for an item's `action`, `Some("alt")` for its `alt_action`, and
+    /// otherwise the id of one of its `actions`.
+    pub fn activate(&mut self, key: &str, action: Option<&str>) -> Option<String> {
         let sender = self.running.as_ref()?.sender.clone();
         let state = self.state.0.lock().expect("extension state lock poisoned");
         let done_count = state.done_count;
-        let message = if alt {
-            json!({"type": "activate", "key": key, "alt": true})
-        } else {
-            json!({"type": "activate", "key": key})
+        let message = match action {
+            // `alt` keeps extensions written before `actions` working.
+            Some("alt") => json!({"type": "activate", "key": key, "action": "alt", "alt": true}),
+            Some(action) => json!({"type": "activate", "key": key, "action": action}),
+            None => json!({"type": "activate", "key": key}),
         };
         if sender.send(message).is_err() {
             return None;
@@ -668,6 +682,7 @@ mod tests {
             icon: None,
             preview: None,
             alt_action: None,
+            actions: Vec::new(),
             score: None,
             confirm: false,
         }
