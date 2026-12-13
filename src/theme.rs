@@ -43,6 +43,23 @@ impl Palette {
         }
     }
 
+    /// The palette with every color's opacity multiplied by `alpha`, for fading.
+    pub fn faded(mut self, alpha: f32) -> Self {
+        for color in [
+            &mut self.panel,
+            &mut self.border,
+            &mut self.divider,
+            &mut self.text,
+            &mut self.selected,
+            &mut self.accent_text,
+            &mut self.accent,
+            &mut self.shadow,
+        ] {
+            color.a *= alpha;
+        }
+        self
+    }
+
     /// Text color at reduced emphasis.
     pub fn dim(&self, alpha: f32) -> Color {
         Color {

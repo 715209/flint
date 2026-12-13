@@ -7,7 +7,7 @@ edition = "2024"
 dirs = "7.0.0"
 freedesktop-desktop-entry = "0.8.4"
 freedesktop-icons = "0.4.0"
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "svg", "image", "thread-pool", "advanced", "wayland"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "thread-pool", "advanced", "wayland"] }
 iced_layershell = "0.19"
 image = { version = "0.25", default-features = false, features = ["png"] }
 niri-ipc = "26.4"

@@ -1,10 +1,11 @@
 //! The resident daemon: owns the app index and shows the launcher surface on demand.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{
-    Space, column, container, image, mouse_area, operation, rich_text, row, span, svg, text,
+    Space, column, container, image, mouse_area, operation, rich_text, row, span, stack, svg, text,
     text_input,
 };
 use iced::{
@@ -34,6 +35,12 @@ const FOOTER_HEIGHT: f32 = 32.0;
 const SHADOW_MARGIN: f32 = 32.0;
 /// Distance from the top of the screen to the panel.
 const TOP_OFFSET: i32 = 180;
+const FADE_IN: Duration = Duration::from_millis(90);
+/// The fade starts this far in, so the very first frame is already visible.
+const FADE_HEAD_START: Duration = Duration::from_millis(25);
+/// Distance the panel rises while fading in.
+const FADE_RISE: f32 = 6.0;
+const SELECTION_SLIDE: Duration = Duration::from_millis(70);
 
 const INTER: Font = Font::with_name("Inter");
 const INTER_MEDIUM: Font = Font {
@@ -80,6 +87,7 @@ enum Message {
     Activate,
     Hide,
     WindowClosed(window::Id),
+    Frame(Instant),
 }
 
 struct Flint {
@@ -99,6 +107,11 @@ struct Flint {
     selected: usize,
     /// Index of the first visible row.
     scroll: usize,
+
+    now: Instant,
+    shown_at: Instant,
+    /// Where the selection highlight slides from: its y offset and start time.
+    slide: Option<(f32, Instant)>,
 }
 
 impl Flint {
@@ -118,6 +131,9 @@ impl Flint {
             rows: Vec::new(),
             selected: 0,
             scroll: 0,
+            now: Instant::now(),
+            shown_at: Instant::now(),
+            slide: None,
             config,
         };
         let task = state.reindex();
@@ -141,6 +157,9 @@ impl Flint {
         ];
         if self.window.is_some() {
             subscriptions.push(keyboard::listen().filter_map(on_key));
+            if self.animating() {
+                subscriptions.push(window::frames().map(Message::Frame));
+            }
         }
         Subscription::batch(subscriptions)
     }
@@ -164,14 +183,18 @@ impl Flint {
                 self.query = query;
                 self.selected = 0;
                 self.scroll = 0;
+                self.slide = None;
                 self.refresh();
                 Task::none()
             }
             Message::Move(delta) => {
                 if !self.rows.is_empty() {
                     let len = self.rows.len() as isize;
+                    let from = self.highlight_y();
                     self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
                     self.keep_selection_visible();
+                    self.now = Instant::now();
+                    self.slide = self.config.animations.then_some((from, self.now));
                 }
                 Task::none()
             }
@@ -185,6 +208,10 @@ impl Flint {
                 if self.window == Some(id) {
                     self.window = None;
                 }
+                Task::none()
+            }
+            Message::Frame(now) => {
+                self.now = now;
                 Task::none()
             }
             // Layer-shell actions are consumed by the runtime before reaching here.
@@ -203,6 +230,9 @@ impl Flint {
         self.query.clear();
         self.selected = 0;
         self.scroll = 0;
+        self.slide = None;
+        self.now = Instant::now();
+        self.shown_at = self.now - FADE_HEAD_START;
         self.refresh();
 
         let (id, open) = Message::layershell_open(NewLayerShellSettings {
@@ -266,6 +296,36 @@ impl Flint {
         }
     }
 
+    fn animating(&self) -> bool {
+        self.config.animations
+            && (self.now < self.shown_at + FADE_IN
+                || self
+                    .slide
+                    .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE))
+    }
+
+    /// Progress of the fade-in, 0 to 1.
+    fn fade(&self) -> f32 {
+        if !self.config.animations {
+            return 1.0;
+        }
+        ease_out(self.now.duration_since(self.shown_at).as_secs_f32() / FADE_IN.as_secs_f32())
+    }
+
+    /// Current y offset of the selection highlight within the list.
+    fn highlight_y(&self) -> f32 {
+        let target = self.selected.saturating_sub(self.scroll) as f32 * ROW_HEIGHT;
+        match self.slide {
+            Some((from, start)) => {
+                let t = ease_out(
+                    self.now.duration_since(start).as_secs_f32() / SELECTION_SLIDE.as_secs_f32(),
+                );
+                from + (target - from) * t
+            }
+            None => target,
+        }
+    }
+
     /// The surface keeps one size for its whole life so typing never waits on a
     /// compositor resize; the panel inside it shrinks to its content.
     fn surface_size(&self) -> (u32, u32) {
@@ -278,14 +338,16 @@ impl Flint {
     }
 
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
-        let p = self.palette;
+        let fade = self.fade();
+        let p = self.palette.faded(fade);
 
         let input = row![
             svg(self.search_icon.clone())
                 .width(20)
                 .height(20)
+                .opacity(0.5 * fade)
                 .style(move |_, _| svg::Style {
-                    color: Some(p.dim(0.5))
+                    color: Some(p.text)
                 }),
             text_input("Search", &self.query)
                 .id(INPUT_ID)
@@ -321,14 +383,28 @@ impl Flint {
                 .padding(Padding::from([12, 12]))
                 .into()
         } else {
-            column(
-                self.rows
-                    .iter()
-                    .enumerate()
-                    .skip(self.scroll)
-                    .take(visible)
-                    .map(|(i, row)| self.row(i, row)),
+            let highlight = container(
+                container(Space::new())
+                    .width(Length::Fill)
+                    .height(ROW_HEIGHT)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(p.selected)),
+                        border: border::rounded(7),
+                        ..Default::default()
+                    }),
             )
+            .padding(Padding::ZERO.top(self.highlight_y()));
+            stack![
+                highlight,
+                column(
+                    self.rows
+                        .iter()
+                        .enumerate()
+                        .skip(self.scroll)
+                        .take(visible)
+                        .map(|(i, row)| self.row(i, row, p, fade)),
+                )
+            ]
             .into()
         };
 
@@ -339,8 +415,8 @@ impl Flint {
         let footer = container(
             row![
                 Space::new().width(Length::Fill),
-                self.hint("↵", action),
-                self.hint("Esc", "Close")
+                self.hint("↵", action, p),
+                self.hint("Esc", "Close", p)
             ]
             .spacing(16)
             .align_y(Alignment::Center),
@@ -351,9 +427,9 @@ impl Flint {
 
         let panel = container(column![
             input,
-            self.divider(),
+            divider(p.divider),
             container(list).padding(LIST_PADDING).width(Length::Fill),
-            self.divider(),
+            divider(p.divider),
             footer,
         ])
         .width(self.config.width)
@@ -371,18 +447,21 @@ impl Flint {
         });
 
         container(panel)
-            .padding(SHADOW_MARGIN)
+            .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
-    fn row<'a>(&'a self, i: usize, row: &'a Row) -> Element<'a, Message> {
-        let p = self.palette;
+    fn row<'a>(&'a self, i: usize, row: &'a Row, p: Palette, fade: f32) -> Element<'a, Message> {
         let selected = i == self.selected;
 
         let icon: Element<'_, Message> = match &row.icon {
-            Some(handle) => image(handle.clone()).width(26).height(26).into(),
+            Some(handle) => image(handle.clone())
+                .width(26)
+                .height(26)
+                .opacity(fade)
+                .into(),
             None => Space::new().width(26).height(26).into(),
         };
 
@@ -417,19 +496,13 @@ impl Flint {
                 .height(ROW_HEIGHT)
                 .width(Length::Fill)
                 .padding(Padding::from([0, 10]))
-                .align_y(Alignment::Center)
-                .style(move |_| container::Style {
-                    background: selected.then_some(Background::Color(p.selected)),
-                    border: border::rounded(7),
-                    ..Default::default()
-                }),
+                .align_y(Alignment::Center),
         )
         .on_press(Message::Select(i))
         .into()
     }
 
-    fn hint<'a>(&self, key: &'a str, label: &'a str) -> Element<'a, Message> {
-        let p = self.palette;
+    fn hint<'a>(&self, key: &'a str, label: &'a str, p: Palette) -> Element<'a, Message> {
         row![
             container(text(key).size(12).color(p.dim(0.45)))
                 .padding(Padding::from([0, 5]))
@@ -443,16 +516,19 @@ impl Flint {
         .align_y(Alignment::Center)
         .into()
     }
+}
 
-    fn divider(&self) -> Element<'_, Message> {
-        let color = self.palette.divider;
-        container(Space::new().width(Length::Fill).height(1))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(color)),
-                ..Default::default()
-            })
-            .into()
-    }
+fn divider<'a>(color: Color) -> Element<'a, Message> {
+    container(Space::new().width(Length::Fill).height(1))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
 /// Splits `title` into spans, drawing the chars at `highlight` in the accent color.
