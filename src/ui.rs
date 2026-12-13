@@ -1761,6 +1761,9 @@ impl Flint {
                 }),
             _ => None,
         };
+        // An image fills its cell and is rounded and anti-aliased itself; a hairline frame on
+        // its edge would only let stray image pixels show beside it.
+        let pictured = preview.is_some() || matches!(row.icon, Icon::Image(_));
         let icon: Element<'_, Message> = if let Some(handle) = preview {
             image(handle)
                 .width(cell_size)
@@ -1801,7 +1804,11 @@ impl Flint {
             .style(move |_| container::Style {
                 border: border::rounded(ROW_RADIUS)
                     .color(if selected { p.accent } else { p.border })
-                    .width(if selected { 3.0 } else { 1.0 }),
+                    .width(match (selected, pictured) {
+                        (true, _) => 3.0,
+                        (false, true) => 0.0,
+                        (false, false) => 1.0,
+                    }),
                 ..Default::default()
             });
         mouse_area(stack![
