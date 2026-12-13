@@ -1,0 +1,5 @@
+name = "emoji"
+title = "Emoji"
+exec = ["python3", "main.py"]
+search = true
+mode = true

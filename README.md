@@ -84,6 +84,30 @@ flint reads `~/.config/flint/config.toml` each time it is shown. See
 See the [extension guide](docs/extensions.md) for the manifest, JSON-lines protocol, and
 Python helper.
 
+### Web search
+
+Type a prefix and some text, such as `g flint launcher` or `gh wayland`. The built-in
+prefixes are `g` (Google), `ddg` (DuckDuckGo), `gh` (GitHub), `yt` (YouTube),
+`w` (Wikipedia), `nix` (NixOS packages), `nixopt` (NixOS options), `hm` (Home Manager
+options), `crates` (crates.io), and `rs` (docs.rs). Other queries get a low-priority web
+search row, and URLs and domains such as `example.com` also get an Open row.
+Both actions use `xdg-open`.
+
+Add or override prefixes with HTTP(S) URL templates containing `{query}`, and set
+the default prefix for the fallback search (defaults to `g`):
+
+```toml
+[extensions.websearch]
+default = "ddg"
+engines = { mdn = "https://developer.mozilla.org/en-US/search?q={query}" }
+```
+
+### Emoji and symbols
+
+Open **Emoji** from the launcher or run `flint show emoji`. Type word prefixes like
+`grin face` to filter the picker, or use `:fire` in the main search. Press Enter to
+copy the selected character. The picker works offline and has no extension settings.
+
 ## Development
 
 ```sh
