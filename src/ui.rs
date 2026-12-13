@@ -412,7 +412,8 @@ impl Flint {
             }
             Message::LeaveMode if self.pane == Pane::Action => {
                 if !std::mem::take(&mut self.just_emptied) && self.action_query.is_empty() {
-                    self.pane = Pane::Subject;
+                    self.set_pane(Pane::Subject);
+                    return operation::focus(INPUT_ID);
                 }
                 Task::none()
             }
@@ -788,8 +789,7 @@ impl Flint {
         let action = match (shortcut, self.pane) {
             (None, Pane::Subject) => row.actions.first(),
             (None, Pane::Action) => self.actions().get(self.action_selected).copied(),
-            (Some(_), Pane::Subject) => row.actions.iter().find(|a| a.shortcut == shortcut),
-            (Some(_), Pane::Action) => None,
+            (Some(_), _) => row.actions.iter().find(|a| a.shortcut == shortcut),
         };
         let Some(action) = action.map(|action| action.id) else {
             return Task::none();
@@ -1076,8 +1076,17 @@ impl Flint {
                 )
                 .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
                 .clip(true),
+                // Also where a provider asks for confirmation.
+                container(
+                    text(&row.detail)
+                        .size(12)
+                        .color(p.dim(0.45))
+                        .wrapping(Wrapping::None),
+                )
+                .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
+                .clip(true),
             ]
-            .spacing(10)
+            .spacing(6)
             .align_x(Alignment::Center)
             .into(),
             None if self.query.trim().is_empty() => svg(self.search_icon.clone())
@@ -1260,11 +1269,13 @@ impl Flint {
                 .padding(Padding::from([12, 12]))
                 .into();
         }
+        let visible = self.config.max_results.max(1);
         column(
             actions
                 .iter()
-                .take(self.config.max_results.max(1))
                 .enumerate()
+                .skip((self.action_selected + 1).saturating_sub(visible))
+                .take(visible)
                 .map(|(i, action)| {
                     let selected = i == self.action_selected;
                     let mut content = row![text(action.label).size(14).width(Length::Fill),]
