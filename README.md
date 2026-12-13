@@ -100,6 +100,7 @@ to open the clipboard mode directly.
 - Entries tagged with `x-kde-passwordManagerHint` (password managers and sensitive copies) are
   skipped and never stored.
 - Press Enter on an entry to copy it back to the clipboard.
+- Press Delete on an entry to remove it.
 - Stored under `$XDG_DATA_HOME/flint/clipboard/` (mode `0700`, files `0600`). Configure
   `[clipboard]` (`enabled`, `max_entries`) in `config.toml`.
 

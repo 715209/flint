@@ -111,6 +111,16 @@ pub trait Provider: Send {
     /// Runs a row this provider produced.
     fn activate(&mut self, key: &str, cx: &Context) -> Effect;
 
+    /// Whether `remove` can delete this row (shows the Del hint).
+    fn can_remove(&self, _key: &str) -> bool {
+        false
+    }
+
+    /// Deletes a row this provider produced. Returns true if something was removed. Must not block.
+    fn remove(&mut self, _key: &str) -> bool {
+        false
+    }
+
     /// Handles Enter when there is no row to activate.
     fn activate_empty(&mut self, _query: &str, _cx: &Context) -> Option<Effect> {
         None

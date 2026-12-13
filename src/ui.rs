@@ -88,6 +88,7 @@ enum Message {
     Move(isize),
     Select(usize),
     Activate,
+    Remove,
     Hide,
     LeaveMode,
     WindowOpened,
@@ -247,9 +248,13 @@ impl Flint {
                 Task::none()
             }
             Message::Query(query) => {
+                if query == self.query {
+                    self.just_emptied = false;
+                    return Task::none();
+                }
                 self.just_emptied = !self.query.is_empty() && query.is_empty();
+                self.selected = selection_after_query(&self.query, &query, self.selected);
                 self.query = query;
-                self.selected = 0;
                 self.scroll = 0;
                 self.slide = None;
                 self.refresh();
@@ -288,6 +293,11 @@ impl Flint {
             }
             Message::Activate if self.selector.is_none() => self.activate(),
             Message::Activate => Task::none(),
+            Message::Remove if self.selector.is_none() => {
+                self.remove_selected();
+                Task::none()
+            }
+            Message::Remove => Task::none(),
             Message::Hide => self.hide(),
             Message::WindowOpened => operation::focus(INPUT_ID),
             Message::WindowClosed(id) => {
@@ -536,6 +546,21 @@ impl Flint {
         self.hide()
     }
 
+    fn remove_selected(&mut self) {
+        let Some(Target::Provider { provider, key }) =
+            self.rows.get(self.selected).map(|row| row.target.clone())
+        else {
+            return;
+        };
+        if self
+            .providers
+            .get_mut(provider)
+            .is_some_and(|provider| provider.remove(&key))
+        {
+            self.refresh();
+        }
+    }
+
     fn apply_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Hide => self.hide(),
@@ -751,14 +776,25 @@ impl Flint {
             },
             |row| row.action,
         );
+        let can_remove = self.rows.get(self.selected).is_some_and(|row| {
+            if let Target::Provider { provider, key } = &row.target {
+                self.providers
+                    .get(*provider)
+                    .is_some_and(|provider| provider.can_remove(key))
+            } else {
+                false
+            }
+        });
+        let mut footer_hints = row![Space::new().width(Length::Fill)];
+        if can_remove {
+            footer_hints = footer_hints.push(self.hint("Del", "Remove", p));
+        }
         let footer = container(
-            row![
-                Space::new().width(Length::Fill),
-                self.hint("↵", action, p),
-                self.hint("Esc", "Close", p)
-            ]
-            .spacing(16)
-            .align_y(Alignment::Center),
+            footer_hints
+                .push(self.hint("↵", action, p))
+                .push(self.hint("Esc", "Close", p))
+                .spacing(16)
+                .align_y(Alignment::Center),
         )
         .height(FOOTER_HEIGHT)
         .padding(Padding::from([0, 14]))
@@ -938,6 +974,7 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
     };
     match key.as_ref() {
         keyboard::Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
+        keyboard::Key::Named(Named::Delete) if !repeat => Some(Message::Remove),
         keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
         keyboard::Key::Named(Named::Backspace) => Some(Message::LeaveMode),
         keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(1)),
@@ -992,6 +1029,10 @@ fn ipc_commands() -> impl iced::futures::Stream<Item = ipc::Event> {
     rx
 }
 
+fn selection_after_query(current: &str, next: &str, selected: usize) -> usize {
+    if current == next { selected } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,6 +1051,20 @@ mod tests {
         }
     }
 
+    fn delete_event(repeat: bool) -> keyboard::Event {
+        use keyboard::key::{Code, Named, Physical};
+
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Delete),
+            modified_key: keyboard::Key::Named(Named::Delete),
+            physical_key: Physical::Code(Code::Delete),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat,
+        }
+    }
+
     #[test]
     fn repeated_enter_does_not_activate() {
         assert!(matches!(
@@ -1017,5 +1072,17 @@ mod tests {
             Some(Message::Activate)
         ));
         assert!(on_key(enter_event(true)).is_none());
+    }
+
+    #[test]
+    fn delete_removes_once_per_key_press() {
+        assert!(matches!(on_key(delete_event(false)), Some(Message::Remove)));
+        assert!(on_key(delete_event(true)).is_none());
+    }
+
+    #[test]
+    fn unchanged_query_keeps_selection_but_changed_query_resets_it() {
+        assert_eq!(selection_after_query("clipboard", "clipboard", 2), 2);
+        assert_eq!(selection_after_query("clipboard", "clip", 2), 0);
     }
 }

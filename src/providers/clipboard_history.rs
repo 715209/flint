@@ -255,6 +255,14 @@ impl Store {
         files
     }
 
+    fn remove(&mut self, id: u64) -> Option<Vec<String>> {
+        let pos = self.entries.iter().position(|entry| entry.id == id)?;
+        let entry = self.entries.remove(pos);
+        self.icons.remove(&entry.id);
+        self.search_prefixes.remove(&entry.id);
+        Some(entry.image.map(|meta| meta.file).into_iter().collect())
+    }
+
     fn remove_files(&self, files: &[String]) {
         let Some(dir) = &self.dir else {
             return;
@@ -494,6 +502,32 @@ impl Provider for ClipboardHistory {
             }
         }
         Effect::Hide
+    }
+
+    fn can_remove(&self, key: &str) -> bool {
+        key.parse::<u64>().is_ok()
+    }
+
+    fn remove(&mut self, key: &str) -> bool {
+        let Ok(id) = key.parse::<u64>() else {
+            return false;
+        };
+        let files = self
+            .store
+            .lock()
+            .expect("clipboard store lock poisoned")
+            .remove(id);
+        let Some(files) = files else {
+            return false;
+        };
+        let store = Arc::clone(&self.store);
+        std::thread::spawn(move || {
+            let store = store.lock().expect("clipboard store lock poisoned");
+            if store.save() {
+                store.remove_files(&files);
+            }
+        });
+        true
     }
 }
 
@@ -1234,6 +1268,46 @@ mod tests {
     }
 
     #[test]
+    fn remove_drops_entries_caches_and_persists() {
+        let dir = temp_dir("remove");
+        let mut store = Store::load(Some(dir.clone()));
+        assert!(store.record_text("remove this text".into(), 10, 100));
+        let text_id = store.entries[0].id;
+        let png = sample_png(64, 128, 192);
+        let (w, h, thumb) = decode_png(&png).unwrap();
+        assert!(store.record_image(&png, w, h, thumb, 10, 200));
+        let image_entry = store.entries[0].clone();
+        let image_id = image_entry.id;
+        let image_file = dir.join(&image_entry.image.as_ref().unwrap().file);
+        assert!(image_file.exists());
+        assert!(store.icons.contains_key(&image_id));
+        assert!(store.search_prefixes.contains_key(&text_id));
+
+        assert!(store.remove(text_id).unwrap().is_empty());
+        assert!(!store.search_prefixes.contains_key(&text_id));
+
+        let files = store.remove(image_id).unwrap();
+        assert_eq!(files, [image_entry.image.unwrap().file]);
+        assert!(!store.icons.contains_key(&image_id));
+        assert!(image_file.exists());
+        assert!(store.save());
+        store.remove_files(&files);
+        assert!(!image_file.exists());
+
+        let reloaded = Store::load(Some(dir.clone()));
+        assert!(!reloaded.entries.iter().any(|entry| entry.id == text_id));
+        assert!(!reloaded.entries.iter().any(|entry| entry.id == image_id));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_unknown_entry_returns_none() {
+        let mut store = Store::load(None);
+        assert!(store.remove(3).is_none());
+    }
+
+    #[test]
     fn persistence_round_trip_and_permissions() {
         let dir = temp_dir("persist");
         let mut store = Store::load(Some(dir.clone()));
@@ -1348,6 +1422,23 @@ mod tests {
         assert!(provider.mode().is_none());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn can_remove_accepts_entry_keys_but_not_open_command() {
+        let provider = ClipboardHistory {
+            enabled: Arc::new(AtomicBool::new(true)),
+            watcher_started: true,
+            notify: Notify::new(),
+            store: Arc::new(Mutex::new(Store::load(None))),
+            max_entries: Arc::new(AtomicUsize::new(10)),
+            icon: svg::Handle::from_memory(
+                include_bytes!("../../assets/icons/clipboard.svg").as_slice(),
+            ),
+        };
+
+        assert!(!provider.can_remove("open"));
+        assert!(provider.can_remove("3"));
     }
 
     #[test]
