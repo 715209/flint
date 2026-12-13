@@ -7,6 +7,7 @@
   libxkbcommon,
   vulkan-loader,
   libGL,
+  wtype,
 }:
 
 let
@@ -48,6 +49,9 @@ rustPlatform.buildRustPackage {
     wayland
     libxkbcommon
   ];
+
+  # Types and pastes into the window under the launcher.
+  env.FLINT_WTYPE = lib.getExe wtype;
 
   postInstall = ''
     mkdir -p $out/share/flint/extensions

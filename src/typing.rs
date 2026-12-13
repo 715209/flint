@@ -5,7 +5,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Long enough for the launcher to close and the window under it to take the keyboard.
-const HANDOVER: Duration = Duration::from_millis(200);
+/// Packagers set `FLINT_WTYPE` at build time to the full path.
+const WTYPE: &str = match option_env!("FLINT_WTYPE") {
+    Some(path) => path,
+    None => "wtype",
+};
+const KEYMAP_SETTLE_MS: &str = "100";
+const HANDOVER: Duration = Duration::from_millis(150);
 
 /// Types `text` into the focused window after the launcher has closed.
 pub fn type_text(text: String) {
@@ -22,7 +28,9 @@ pub fn paste() {
 fn send(args: Vec<String>) {
     std::thread::spawn(move || {
         std::thread::sleep(HANDOVER);
-        let status = Command::new("wtype")
+        let status = Command::new(WTYPE)
+            // The window needs a moment with wtype's keymap, or it drops the first key.
+            .args(["-s", KEYMAP_SETTLE_MS])
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
