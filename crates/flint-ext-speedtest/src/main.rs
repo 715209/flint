@@ -233,7 +233,13 @@ fn download_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> 
                         Ok(n) => {
                             moved.fetch_add(n as u64, Ordering::Relaxed);
                         }
-                        Err(_) => break 'requests,
+                        Err(error) => {
+                            let mut first = first_error.lock().unwrap();
+                            if first.is_none() {
+                                *first = Some(error.to_string());
+                            }
+                            break 'requests;
+                        }
                     }
                 }
             }
