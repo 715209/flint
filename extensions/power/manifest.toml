@@ -1,0 +1,51 @@
+name = "power"
+title = "Power"
+
+[[command]]
+title = "Lock"
+detail = "Lock the current session"
+run = ["loginctl", "lock-session"]
+icon = "system-lock-screen"
+
+[[command]]
+title = "Suspend (Sleep)"
+detail = "Suspend the computer"
+run = ["systemctl", "suspend"]
+icon = "system-suspend"
+
+[[command]]
+title = "Log out"
+detail = "End the current session"
+run = ["sh", "-c", '''
+if [ -n "$NIRI_SOCKET" ]; then
+    exec niri msg action quit --skip-confirmation
+elif [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]; then
+    exec hyprctl dispatch exit
+else
+    sid="${XDG_SESSION_ID:-$(loginctl show-user "$USER" -p Display --value)}"
+    exec loginctl terminate-session "$sid"
+fi
+''']
+confirm = true
+icon = "system-log-out"
+
+[[command]]
+title = "Reboot (Restart)"
+detail = "Restart the computer"
+run = ["systemctl", "reboot"]
+confirm = true
+icon = "system-reboot"
+
+[[command]]
+title = "Shut down (Power off)"
+detail = "Turn off the computer"
+run = ["systemctl", "poweroff"]
+confirm = true
+icon = "system-shutdown"
+
+[[command]]
+title = "Reboot to firmware"
+detail = "Restart into firmware setup"
+run = ["systemctl", "reboot", "--firmware-setup"]
+confirm = true
+icon = "system-reboot"
