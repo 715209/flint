@@ -161,8 +161,10 @@ impl Store {
                 },
             );
         }
-        self.evict(max_entries);
-        self.save();
+        let evicted_files = self.evict(max_entries);
+        if self.save() {
+            self.remove_files(&evicted_files);
+        }
         true
     }
 
@@ -209,8 +211,10 @@ impl Store {
                 },
             );
         }
-        self.evict(max_entries);
-        self.save();
+        let evicted_files = self.evict(max_entries);
+        if self.save() {
+            self.remove_files(&evicted_files);
+        }
         true
     }
 
@@ -227,29 +231,42 @@ impl Store {
         })
     }
 
-    fn evict(&mut self, max_entries: usize) {
+    fn evict(&mut self, max_entries: usize) -> Vec<String> {
         if self.entries.len() <= max_entries {
-            return;
+            return Vec::new();
         }
         let evicted = self.entries.split_off(max_entries);
+        let mut files = Vec::new();
         for entry in evicted {
             self.icons.remove(&entry.id);
-            if let (Some(dir), Some(meta)) = (&self.dir, &entry.image) {
-                let _ = fs::remove_file(dir.join(&meta.file));
+            if let Some(meta) = entry.image {
+                files.push(meta.file);
             }
         }
+        files
     }
 
-    fn save(&self) {
+    fn remove_files(&self, files: &[String]) {
         let Some(dir) = &self.dir else {
             return;
         };
+        for file in files {
+            let _ = fs::remove_file(dir.join(file));
+        }
+    }
+
+    fn save(&self) -> bool {
+        let Some(dir) = &self.dir else {
+            return true;
+        };
         let Ok(json) = serde_json::to_vec_pretty(&self.entries) else {
-            return;
+            return false;
         };
         if let Err(e) = write_private_file(dir, &dir.join("history.json"), &json) {
             eprintln!("flint: cannot save clipboard history: {e}");
+            return false;
         }
+        true
     }
 }
 
