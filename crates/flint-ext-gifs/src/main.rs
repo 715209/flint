@@ -309,15 +309,15 @@ impl Extension for Gifs {
             return vec![missing_key_item()];
         }
 
-        let term = if query.trim().is_empty() {
-            self.state
-                .lock()
-                .expect("KLIPY state lock poisoned")
-                .remembered_query
-                .clone()
-                .unwrap_or_default()
-        } else {
-            query.trim().to_owned()
+        let query = query.trim();
+        let term = {
+            let mut state = self.state.lock().expect("KLIPY state lock poisoned");
+            if query.is_empty() {
+                state.remembered_query.clone().unwrap_or_default()
+            } else {
+                state.remembered_query = None;
+                query.to_owned()
+            }
         };
         let trending = term.is_empty();
         let key = if trending {
@@ -1265,6 +1265,26 @@ mod tests {
         assert_eq!(state.current_key.as_deref(), Some("search:new query"));
         assert!(state.request_pending);
         assert_eq!(state.current_results[0].slug, "previous");
+    }
+
+    #[test]
+    fn remembered_query_is_cleared_after_user_types_in_mode() {
+        let mut gifs = Gifs::default();
+        gifs.settings.api_key = Some("key".into());
+        gifs.state.lock().unwrap().remembered_query = Some("cat".into());
+
+        gifs.query("", true);
+        assert_eq!(
+            gifs.state.lock().unwrap().current_key.as_deref(),
+            Some("search:cat")
+        );
+
+        gifs.query("dog", true);
+        gifs.query("", true);
+        assert_eq!(
+            gifs.state.lock().unwrap().current_key.as_deref(),
+            Some(TRENDING_KEY)
+        );
     }
 
     #[test]
