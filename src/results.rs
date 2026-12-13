@@ -161,7 +161,7 @@ fn provider_row(provider: usize, item: Item) -> Row {
 }
 
 /// Whether every word of `query` starts some word of `text`, ignoring case and accents.
-fn words_start_with(text: &str, query: &str) -> bool {
+pub(crate) fn words_start_with(text: &str, query: &str) -> bool {
     let fold = |s: &str| -> String {
         s.chars()
             .map(nucleo_matcher::chars::normalize)

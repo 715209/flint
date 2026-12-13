@@ -30,3 +30,4 @@ wl-clipboard-rs = "0.9.5"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 fend-core = "1.5.9"
+ignore = "0.4"

@@ -132,6 +132,22 @@ to open the clipboard mode directly.
 - Stored under `$XDG_DATA_HOME/flint/clipboard/` (mode `0700`, files `0600`). Configure
   `[clipboard]` (`enabled`, `max_entries`) in `config.toml`.
 
+### Files
+
+Type `files` in the launcher and open **Files**, or run `flint show files`. The mode searches
+file and folder names, and the folders on the way: `taxes summary` finds
+`~/taxes/2025/summary.pdf`. Before you type it lists what you opened lately.
+
+- The main search also shows up to three files, for a query of three or more characters whose
+  words each start a word of the name.
+- A query starting with `/` or `~/` browses that folder instead, in the main search as well;
+  what follows the last slash filters it. **Browse** on a folder steps into it.
+- Enter opens with the default application. The other actions are **Show in Folder** and
+  **Copy Path**.
+- The folders in `roots` are indexed in memory at startup and again when the launcher is shown
+  and the index is over a minute old. Hidden and git-ignored entries are skipped, as are the
+  names in `exclude`. Configure `[files]` (`enabled`, `roots`, `exclude`) in `config.toml`.
+
 ### Calculator
 
 Type a math expression, percentage, base conversion, or unit conversion directly in the main

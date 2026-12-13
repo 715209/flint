@@ -1075,6 +1075,20 @@ impl Flint {
                 }
                 Task::none()
             }
+            Effect::Query(query) => {
+                self.clear_preview();
+                self.reset_tiles();
+                self.query = query;
+                self.just_emptied = false;
+                self.selected = 0;
+                self.scroll = 0;
+                self.slide = None;
+                self.refresh();
+                Task::batch([
+                    operation::focus(INPUT_ID),
+                    operation::move_cursor_to_end(INPUT_ID),
+                ])
+            }
             Effect::Screenshot(kind) => self.screenshot(kind),
         }
     }
