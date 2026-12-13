@@ -1,8 +1,14 @@
 //! The resident daemon: owns the app index and shows the launcher surface on demand.
 
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use ::image::AnimationDecoder;
+use iced::futures::StreamExt;
+use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{
     Space, column, container, image, mouse_area, operation, rich_text, row, span, stack, svg, text,
@@ -22,10 +28,11 @@ use crate::apps::{self, AppIndex};
 use crate::capture::{self, Shot};
 use crate::compositor::{self, Compositor, WindowInfo};
 use crate::config::Config;
+use crate::grid::{GRID_GAP, GridMetrics, LIST_PADDING, ROW_HEIGHT, grid_metrics};
 use crate::history::History;
 use crate::ipc;
 use crate::providers::dmenu::{self, Dmenu};
-use crate::providers::{self, Context, Effect, Icon, Notify, Provider};
+use crate::providers::{self, Context, Effect, Icon, Layout, Notify, Provider};
 use crate::results::{self, Row, Target};
 use crate::screenshot::{self, Kind};
 use crate::selector::{self, Selector};
@@ -33,8 +40,6 @@ use crate::theme::Palette;
 
 const INPUT_ID: &str = "query";
 const INPUT_HEIGHT: f32 = 54.0;
-const ROW_HEIGHT: f32 = 40.0;
-const LIST_PADDING: f32 = 6.0;
 const FOOTER_HEIGHT: f32 = 32.0;
 /// Transparent space around the panel that the shadow is drawn into.
 const SHADOW_MARGIN: f32 = 32.0;
@@ -48,6 +53,7 @@ const FADE_RISE: f32 = 6.0;
 const SELECTION_SLIDE: Duration = Duration::from_millis(70);
 /// Time given to the compositor to take the launcher off screen before a capture.
 const HIDE_SETTLE: Duration = Duration::from_millis(80);
+const MAX_PREVIEW_FRAMES: usize = 150;
 
 const INTER: Font = Font::with_name("Inter");
 const INTER_SEMIBOLD: Font = Font {
@@ -85,21 +91,109 @@ enum Message {
     ProvidersChanged,
     Indexed(Arc<AppIndex>),
     Query(String),
-    Move(isize),
+    Move(Movement),
     Select(usize),
     Activate,
+    ActivateAlt,
     Remove,
     Hide,
     LeaveMode,
     WindowOpened,
     WindowClosed(window::Id),
     Frame(Instant),
+    PreviewReady(PreviewReady),
+    PreviewTick(u64, Instant),
     Screenshot(Kind),
     /// A capture finished: the output it came from and the image.
     Captured(Kind, Result<(String, Arc<Shot>), String>),
     Selector(selector::Event),
     SelectorKey(keyboard::Event),
     Resized(window::Id, iced::Size),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Movement {
+    Up,
+    Down,
+    Left,
+    Right,
+    TabPrevious,
+    TabNext,
+}
+
+#[derive(Clone, Debug)]
+struct PreviewReady {
+    key: String,
+    path: PathBuf,
+    generation: u64,
+    frames: Vec<image::Handle>,
+    delays: Vec<Duration>,
+    minimum_delay: Duration,
+}
+
+struct AnimatedPreview {
+    key: String,
+    path: PathBuf,
+    generation: u64,
+    frames: Vec<image::Handle>,
+    delays: Vec<Duration>,
+    minimum_delay: Duration,
+    started_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct PreviewTickData {
+    generation: u64,
+    delay: Duration,
+}
+
+static PREVIEW_RECEIVER: Mutex<Option<UnboundedReceiver<PreviewReady>>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct PreviewNotify {
+    sender: UnboundedSender<PreviewReady>,
+}
+
+impl PreviewNotify {
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::unbounded();
+        *PREVIEW_RECEIVER
+            .lock()
+            .expect("preview receiver lock poisoned") = Some(receiver);
+        Self { sender }
+    }
+
+    fn send(&self, preview: PreviewReady) {
+        let _ = self.sender.unbounded_send(preview);
+    }
+}
+
+fn preview_changes() -> iced::futures::stream::BoxStream<'static, PreviewReady> {
+    PREVIEW_RECEIVER
+        .lock()
+        .expect("preview receiver lock poisoned")
+        .take()
+        .map_or_else(
+            || iced::futures::stream::empty().boxed(),
+            |receiver| receiver.boxed(),
+        )
+}
+
+fn preview_ticks(
+    data: &PreviewTickData,
+) -> iced::futures::stream::BoxStream<'static, (u64, Instant)> {
+    let generation = data.generation;
+    let delay = data.delay;
+    let (sender, receiver) = mpsc::unbounded();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(delay);
+            if sender.unbounded_send(Instant::now()).is_err() {
+                break;
+            }
+        }
+    });
+    receiver.map(move |now| (generation, now)).boxed()
 }
 
 struct Flint {
@@ -113,6 +207,10 @@ struct Flint {
     dmenu: Dmenu,
     providers: Vec<Box<dyn Provider>>,
     mode: Option<usize>,
+    preview_notify: PreviewNotify,
+    preview_generation: u64,
+    preview_loading: Option<(String, PathBuf, u64)>,
+    preview: Option<AnimatedPreview>,
 
     /// The launcher surface, when shown.
     window: Option<window::Id>,
@@ -137,6 +235,7 @@ impl Flint {
     fn boot() -> (Self, Task<Message>) {
         let config = Config::load();
         let notify = Notify::new();
+        let preview_notify = PreviewNotify::new();
         let dmenu = Dmenu::default();
         let providers = providers::all(notify.clone(), dmenu.clone());
         let state = Self {
@@ -151,6 +250,10 @@ impl Flint {
             dmenu,
             providers,
             mode: None,
+            preview_notify,
+            preview_generation: 0,
+            preview_loading: None,
+            preview: None,
             window: None,
             selector: None,
             windows: Vec::new(),
@@ -182,6 +285,7 @@ impl Flint {
         let mut subscriptions = vec![
             Subscription::run(ipc_commands).map(Message::Ipc),
             Subscription::run(providers::changes).map(|_| Message::ProvidersChanged),
+            Subscription::run(preview_changes).map(Message::PreviewReady),
             window::open_events().map(|_| Message::WindowOpened),
             window::close_events().map(Message::WindowClosed),
         ];
@@ -194,6 +298,20 @@ impl Flint {
             }));
             if self.animating() {
                 subscriptions.push(window::frames().map(Message::Frame));
+            }
+            if let Some(preview) = self
+                .preview
+                .as_ref()
+                .filter(|preview| preview.frames.len() > 1)
+            {
+                let data = PreviewTickData {
+                    generation: preview.generation,
+                    delay: preview.minimum_delay,
+                };
+                subscriptions.push(
+                    Subscription::run_with(data, preview_ticks)
+                        .map(|(generation, now)| Message::PreviewTick(generation, now)),
+                );
             }
         }
         if self.selector.is_some() {
@@ -267,6 +385,7 @@ impl Flint {
                     && self.query.is_empty()
                     && !self.dmenu.is_pending()
                 {
+                    self.clear_preview();
                     self.mode = None;
                     self.query.clear();
                     self.selected = 0;
@@ -276,14 +395,34 @@ impl Flint {
                 }
                 Task::none()
             }
-            Message::Move(delta) => {
+            Message::Move(movement) => {
                 if !self.rows.is_empty() {
-                    let len = self.rows.len() as isize;
-                    let from = self.highlight_y();
-                    self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
-                    self.keep_selection_visible();
-                    self.now = Instant::now();
-                    self.slide = self.config.animations.then_some((from, self.now));
+                    let next = if self.layout() == Layout::Grid {
+                        let metrics = grid_metrics(self.config.width, self.config.max_results);
+                        let direction = match movement {
+                            Movement::Up => GridDirection::Up,
+                            Movement::Down => GridDirection::Down,
+                            Movement::Left | Movement::TabPrevious => GridDirection::Left,
+                            Movement::Right | Movement::TabNext => GridDirection::Right,
+                        };
+                        grid_move(self.selected, self.rows.len(), metrics.columns, direction)
+                    } else {
+                        let delta = match movement {
+                            Movement::Up | Movement::TabPrevious => -1,
+                            Movement::Down | Movement::TabNext => 1,
+                            Movement::Left | Movement::Right => return Task::none(),
+                        };
+                        (self.selected as isize + delta).rem_euclid(self.rows.len() as isize)
+                            as usize
+                    };
+                    if next != self.selected {
+                        let from = self.highlight_y();
+                        self.selected = next;
+                        self.keep_selection_visible();
+                        self.now = Instant::now();
+                        self.slide = self.config.animations.then_some((from, self.now));
+                        self.sync_preview();
+                    }
                 }
                 Task::none()
             }
@@ -293,6 +432,8 @@ impl Flint {
             }
             Message::Activate if self.selector.is_none() => self.activate(),
             Message::Activate => Task::none(),
+            Message::ActivateAlt if self.selector.is_none() => self.activate_alt(),
+            Message::ActivateAlt => Task::none(),
             Message::Remove if self.selector.is_none() => {
                 self.remove_selected();
                 Task::none()
@@ -304,6 +445,7 @@ impl Flint {
                 if self.window == Some(id) {
                     self.dmenu.cancel();
                     self.window = None;
+                    self.clear_preview();
                 }
                 if self.selector.as_ref().is_some_and(|(s, _)| *s == id) {
                     self.selector = None;
@@ -356,12 +498,57 @@ impl Flint {
                 self.now = now;
                 Task::none()
             }
+            Message::PreviewReady(ready) => {
+                let selected_matches = self
+                    .selected_preview()
+                    .is_some_and(|(key, path)| key == ready.key && path == ready.path);
+                let loading_matches =
+                    self.preview_loading
+                        .as_ref()
+                        .is_some_and(|(key, path, generation)| {
+                            key == &ready.key
+                                && path == &ready.path
+                                && *generation == ready.generation
+                        });
+                if self.window.is_some()
+                    && self.layout() == Layout::Grid
+                    && self.preview_generation == ready.generation
+                    && selected_matches
+                    && loading_matches
+                {
+                    self.preview_loading = None;
+                    self.now = Instant::now();
+                    self.preview = Some(AnimatedPreview {
+                        key: ready.key,
+                        path: ready.path,
+                        generation: ready.generation,
+                        frames: ready.frames,
+                        delays: ready.delays,
+                        minimum_delay: ready.minimum_delay,
+                        started_at: self.now,
+                    });
+                }
+                Task::none()
+            }
+            Message::PreviewTick(generation, now) => {
+                let accepted = self.window.is_some()
+                    && self.layout() == Layout::Grid
+                    && self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.generation == generation);
+                if accepted {
+                    self.now = now;
+                }
+                Task::none()
+            }
             // Layer-shell actions are consumed by the runtime before reaching here.
             _ => Task::none(),
         }
     }
 
     fn show(&mut self, mode: Option<usize>) -> Task<Message> {
+        self.clear_preview();
         self.config = Config::load();
         self.palette = Palette::new(&self.config);
         self.windows = self
@@ -394,6 +581,7 @@ impl Flint {
             namespace: Some("flint".into()),
         });
         self.window = Some(id);
+        self.sync_preview();
         open
     }
 
@@ -410,6 +598,7 @@ impl Flint {
         }
         if self.window.is_some() {
             if name.is_some() || reset {
+                self.clear_preview();
                 self.mode = mode;
                 self.query.clear();
                 self.just_emptied = false;
@@ -426,6 +615,7 @@ impl Flint {
 
     fn hide(&mut self) -> Task<Message> {
         self.dmenu.cancel();
+        self.clear_preview();
         let Some(id) = self.window.take() else {
             return Task::none();
         };
@@ -547,6 +737,27 @@ impl Flint {
         self.hide()
     }
 
+    fn activate_alt(&mut self) -> Task<Message> {
+        let Some(row) = self.rows.get(self.selected) else {
+            return Task::none();
+        };
+        if row.alt_action.is_none() {
+            return Task::none();
+        }
+        let Target::Provider { provider, key } = row.target.clone() else {
+            return Task::none();
+        };
+        let cx = Context {
+            config: &self.config,
+            compositor: self.compositor.as_ref(),
+        };
+        let Some(provider) = self.providers.get_mut(provider) else {
+            return Task::none();
+        };
+        let effect = provider.activate_alt(&key, &cx);
+        self.apply_effect(effect)
+    }
+
     fn remove_selected(&mut self) {
         let Some(Target::Provider { provider, key }) =
             self.rows.get(self.selected).map(|row| row.target.clone())
@@ -575,6 +786,7 @@ impl Flint {
                     .iter()
                     .position(|provider| provider.mode().is_some_and(|mode| mode.name == name))
                 {
+                    self.clear_preview();
                     self.mode = Some(index);
                     self.query.clear();
                     self.just_emptied = false;
@@ -613,15 +825,95 @@ impl Flint {
         };
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.keep_selection_visible();
+        self.sync_preview();
     }
 
     fn keep_selection_visible(&mut self) {
-        let visible = self.config.max_results.max(1);
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + visible {
-            self.scroll = self.selected + 1 - visible;
+        if self.layout() == Layout::Grid {
+            let metrics = grid_metrics(self.config.width, self.config.max_results);
+            let selected_row = self.selected / metrics.columns;
+            if selected_row < self.scroll {
+                self.scroll = selected_row;
+            } else if selected_row >= self.scroll + metrics.visible_rows {
+                self.scroll = selected_row + 1 - metrics.visible_rows;
+            }
+        } else {
+            let visible = self.config.max_results.max(1);
+            if self.selected < self.scroll {
+                self.scroll = self.selected;
+            } else if self.selected >= self.scroll + visible {
+                self.scroll = self.selected + 1 - visible;
+            }
         }
+    }
+
+    fn layout(&self) -> Layout {
+        self.mode
+            .and_then(|index| self.providers.get(index))
+            .and_then(|provider| provider.mode())
+            .map_or(Layout::List, |mode| mode.layout)
+    }
+
+    fn selected_preview(&self) -> Option<(String, PathBuf)> {
+        let row = self.rows.get(self.selected)?;
+        let Target::Provider { key, .. } = &row.target else {
+            return None;
+        };
+        Some((key.clone(), row.preview.clone()?))
+    }
+
+    fn clear_preview(&mut self) {
+        if self.preview.is_some() || self.preview_loading.is_some() {
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+        }
+        self.preview = None;
+        self.preview_loading = None;
+    }
+
+    fn sync_preview(&mut self) {
+        let candidate = if self.window.is_some() && self.layout() == Layout::Grid {
+            self.selected_preview()
+        } else {
+            None
+        };
+        let Some((key, path)) = candidate.filter(|(_, path)| path.is_absolute()) else {
+            self.clear_preview();
+            return;
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.key == key && preview.path == path)
+            || self
+                .preview_loading
+                .as_ref()
+                .is_some_and(|(loading_key, loading_path, _)| {
+                    loading_key == &key && loading_path == &path
+                })
+        {
+            return;
+        }
+
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
+        self.preview = None;
+        self.preview_loading = Some((key.clone(), path.clone(), generation));
+        let max_edge = (grid_metrics(self.config.width, self.config.max_results).cell_size * 2.0)
+            .round()
+            .max(1.0) as u32;
+        let notify = self.preview_notify.clone();
+        std::thread::spawn(move || {
+            if let Ok(decoded) = decode_preview(&path, max_edge) {
+                notify.send(PreviewReady {
+                    key,
+                    path,
+                    generation,
+                    frames: decoded.frames,
+                    delays: decoded.delays,
+                    minimum_delay: decoded.minimum_delay,
+                });
+            }
+        });
     }
 
     fn animating(&self) -> bool {
@@ -673,6 +965,16 @@ impl Flint {
         }
         let fade = self.fade();
         let p = self.palette.faded(fade);
+        let layout = self.layout();
+        let placeholder = if self.mode.is_some() {
+            self.mode
+                .and_then(|index| self.providers.get(index))
+                .and_then(|provider| provider.mode())
+                .and_then(|mode| mode.placeholder)
+                .unwrap_or(std::borrow::Cow::Borrowed("Filter"))
+        } else {
+            std::borrow::Cow::Borrowed("Search")
+        };
 
         let mut input = row![
             svg(self.search_icon.clone())
@@ -704,32 +1006,24 @@ impl Flint {
             );
         }
         input = input.push(
-            text_input(
-                if self.mode.is_some() {
-                    "Filter"
-                } else {
-                    "Search"
-                },
-                &self.query,
-            )
-            .id(INPUT_ID)
-            .on_input(Message::Query)
-            .size(20)
-            .padding(0)
-            .style(move |_, _| text_input::Style {
-                background: Background::Color(Color::TRANSPARENT),
-                border: Border::default(),
-                icon: p.text,
-                placeholder: p.dim(0.35),
-                value: p.text,
-                selection: Color {
-                    a: 0.35,
-                    ..p.accent
-                },
-            }),
+            text_input(&placeholder, &self.query)
+                .id(INPUT_ID)
+                .on_input(Message::Query)
+                .size(20)
+                .padding(0)
+                .style(move |_, _| text_input::Style {
+                    background: Background::Color(Color::TRANSPARENT),
+                    border: Border::default(),
+                    icon: p.text,
+                    placeholder: p.dim(0.35),
+                    value: p.text,
+                    selection: Color {
+                        a: 0.35,
+                        ..p.accent
+                    },
+                }),
         );
 
-        let visible = self.config.max_results.max(1);
         let list: Element<'_, Message> = if self.rows.is_empty() {
             let label = if self.query.trim().is_empty() && self.mode.is_none() {
                 "No applications found"
@@ -739,7 +1033,14 @@ impl Flint {
             container(text(label).size(14).color(p.dim(0.45)))
                 .padding(Padding::from([12, 12]))
                 .into()
+        } else if layout == Layout::Grid {
+            self.grid_view(
+                grid_metrics(self.config.width, self.config.max_results),
+                p,
+                fade,
+            )
         } else {
+            let visible = self.config.max_results.max(1);
             let highlight = container(
                 container(Space::new())
                     .width(Length::Fill)
@@ -786,9 +1087,32 @@ impl Flint {
                 false
             }
         });
-        let mut footer_hints = row![Space::new().width(Length::Fill)];
+        let mut footer_hints = if layout == Layout::Grid {
+            let selected = self.rows.get(self.selected);
+            let mut hints = row![
+                text(selected.map_or("", |row| row.title.as_str()))
+                    .size(13)
+                    .color(p.dim(0.55)),
+            ];
+            if let Some(detail) = selected
+                .map(|row| row.detail.as_str())
+                .filter(|detail| !detail.is_empty())
+            {
+                hints = hints.push(
+                    container(text(detail).size(12).color(p.dim(0.4)))
+                        .max_width(self.config.width * 0.4)
+                        .clip(true),
+                );
+            }
+            hints.push(Space::new().width(Length::Fill))
+        } else {
+            row![Space::new().width(Length::Fill)]
+        };
         if can_remove {
             footer_hints = footer_hints.push(self.hint("Del", "Remove", p));
+        }
+        if let Some(alt_action) = self.rows.get(self.selected).and_then(|row| row.alt_action) {
+            footer_hints = footer_hints.push(self.hint("⇧↵", alt_action, p));
         }
         let footer = container(
             footer_hints
@@ -827,6 +1151,101 @@ impl Flint {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    fn grid_view<'a>(
+        &'a self,
+        metrics: GridMetrics,
+        p: Palette,
+        fade: f32,
+    ) -> Element<'a, Message> {
+        let rows = self
+            .rows
+            .chunks(metrics.columns)
+            .enumerate()
+            .skip(self.scroll)
+            .take(metrics.visible_rows)
+            .map(|(row_index, items)| {
+                let cells = items.iter().enumerate().map(|(column_index, item)| {
+                    let index = row_index * metrics.columns + column_index;
+                    self.grid_cell(index, item, p, fade, metrics.cell_size)
+                });
+                row(cells).spacing(GRID_GAP).into()
+            });
+        column(rows).spacing(GRID_GAP).into()
+    }
+
+    fn grid_cell<'a>(
+        &'a self,
+        i: usize,
+        row: &'a Row,
+        p: Palette,
+        fade: f32,
+        cell_size: f32,
+    ) -> Element<'a, Message> {
+        let selected = i == self.selected;
+        let preview = if selected {
+            self.preview
+                .as_ref()
+                .filter(|preview| {
+                    matches!(&row.target, Target::Provider { key, .. } if key == &preview.key)
+                        && row.preview.as_ref() == Some(&preview.path)
+                })
+                .and_then(|preview| {
+                    let frame = frame_at_elapsed(
+                        self.now.saturating_duration_since(preview.started_at),
+                        &preview.delays,
+                    );
+                    preview.frames.get(frame).cloned()
+                })
+        } else {
+            None
+        };
+        let icon: Element<'_, Message> = if let Some(handle) = preview {
+            image(handle)
+                .width(cell_size)
+                .height(cell_size)
+                .content_fit(iced::ContentFit::Cover)
+                .opacity(fade)
+                .into()
+        } else {
+            match &row.icon {
+                Icon::Image(handle) => image(handle.clone())
+                    .width(cell_size)
+                    .height(cell_size)
+                    .content_fit(iced::ContentFit::Cover)
+                    .opacity(fade)
+                    .into(),
+                Icon::Symbol(handle) => container(
+                    svg(handle.clone())
+                        .width(48)
+                        .height(48)
+                        .opacity(fade)
+                        .style(move |_, _| svg::Style {
+                            color: Some(mix(p.panel, p.text, 0.6)),
+                        }),
+                )
+                .center(cell_size)
+                .into(),
+                Icon::None => Space::new().width(cell_size).height(cell_size).into(),
+            }
+        };
+
+        mouse_area(
+            container(icon)
+                .width(cell_size)
+                .height(cell_size)
+                .clip(true)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: border::rounded(8)
+                        .color(if selected { p.accent } else { p.border })
+                        .width(if selected { 2.0 } else { 1.0 }),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::Select(i))
+        .into()
     }
 
     fn row<'a>(&'a self, i: usize, row: &'a Row, p: Palette, fade: f32) -> Element<'a, Message> {
@@ -903,6 +1322,125 @@ impl Flint {
         .align_y(Alignment::Center)
         .into()
     }
+}
+
+#[derive(Clone, Copy)]
+enum GridDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+struct DecodedFrames {
+    frames: Vec<image::Handle>,
+    delays: Vec<Duration>,
+    minimum_delay: Duration,
+}
+
+fn grid_move(index: usize, count: usize, columns: usize, direction: GridDirection) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let index = index.min(count - 1);
+    let row = index / columns;
+    let column = index % columns;
+    let rows = count.div_ceil(columns);
+    match direction {
+        GridDirection::Left => index.saturating_sub(1),
+        GridDirection::Right => (index + 1).min(count - 1),
+        GridDirection::Up if row > 0 => {
+            let start = (row - 1) * columns;
+            let end = (start + columns).min(count);
+            start + column.min(end - start - 1)
+        }
+        GridDirection::Down if row + 1 < rows => {
+            let start = (row + 1) * columns;
+            let end = (start + columns).min(count);
+            start + column.min(end - start - 1)
+        }
+        _ => index,
+    }
+}
+
+fn frame_at_elapsed(elapsed: Duration, delays: &[Duration]) -> usize {
+    let total = delays.iter().map(Duration::as_nanos).sum::<u128>();
+    if total == 0 {
+        return 0;
+    }
+    let mut elapsed = elapsed.as_nanos() % total;
+    for (index, delay) in delays.iter().enumerate() {
+        let duration = delay.as_nanos();
+        if elapsed < duration {
+            return index;
+        }
+        elapsed -= duration;
+    }
+    delays.len().saturating_sub(1)
+}
+
+fn decode_preview(path: &Path, max_edge: u32) -> ::image::ImageResult<DecodedFrames> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "unknown preview format")
+        })?;
+    let reader = BufReader::new(std::fs::File::open(path)?);
+    match extension.as_str() {
+        "gif" => decode_animation(::image::codecs::gif::GifDecoder::new(reader)?, max_edge),
+        "webp" => decode_animation(::image::codecs::webp::WebPDecoder::new(reader)?, max_edge),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsupported preview format",
+        )
+        .into()),
+    }
+}
+
+fn decode_animation<'a, D>(decoder: D, max_edge: u32) -> ::image::ImageResult<DecodedFrames>
+where
+    D: AnimationDecoder<'a>,
+{
+    let mut frames = Vec::new();
+    let mut delays = Vec::new();
+    for frame in decoder.into_frames().take(MAX_PREVIEW_FRAMES) {
+        let frame = frame?;
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let nanos = u64::from(numerator) * 1_000_000 / u64::from(denominator.max(1));
+        let delay = Duration::from_nanos(nanos);
+        let delay = if delay < Duration::from_millis(20) {
+            Duration::from_millis(100)
+        } else {
+            delay
+        };
+        let buffer = ::image::imageops::thumbnail(frame.buffer(), max_edge.max(1), max_edge.max(1));
+        frames.push(image::Handle::from_rgba(
+            buffer.width(),
+            buffer.height(),
+            buffer.into_raw(),
+        ));
+        delays.push(delay);
+    }
+    if frames.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "preview contains no frames",
+        )
+        .into());
+    }
+    let minimum_delay = delays
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(Duration::from_millis(100));
+    Ok(DecodedFrames {
+        frames,
+        delays,
+        minimum_delay,
+    })
 }
 
 fn divider<'a>(color: Color) -> Element<'a, Message> {
@@ -985,16 +1523,27 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
         return None;
     };
     match key.as_ref() {
+        keyboard::Key::Named(Named::Enter) if !repeat && modifiers.shift() => {
+            Some(Message::ActivateAlt)
+        }
         keyboard::Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
         keyboard::Key::Named(Named::Delete) if !repeat => Some(Message::Remove),
         keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
         keyboard::Key::Named(Named::Backspace) => Some(Message::LeaveMode),
-        keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(1)),
-        keyboard::Key::Named(Named::ArrowUp) => Some(Message::Move(-1)),
-        keyboard::Key::Named(Named::Tab) if modifiers.shift() => Some(Message::Move(-1)),
-        keyboard::Key::Named(Named::Tab) => Some(Message::Move(1)),
-        keyboard::Key::Character("n" | "j") if modifiers.control() => Some(Message::Move(1)),
-        keyboard::Key::Character("p" | "k") if modifiers.control() => Some(Message::Move(-1)),
+        keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(Movement::Down)),
+        keyboard::Key::Named(Named::ArrowUp) => Some(Message::Move(Movement::Up)),
+        keyboard::Key::Named(Named::ArrowLeft) => Some(Message::Move(Movement::Left)),
+        keyboard::Key::Named(Named::ArrowRight) => Some(Message::Move(Movement::Right)),
+        keyboard::Key::Named(Named::Tab) if modifiers.shift() => {
+            Some(Message::Move(Movement::TabPrevious))
+        }
+        keyboard::Key::Named(Named::Tab) => Some(Message::Move(Movement::TabNext)),
+        keyboard::Key::Character("n" | "j") if modifiers.control() => {
+            Some(Message::Move(Movement::Down))
+        }
+        keyboard::Key::Character("p" | "k") if modifiers.control() => {
+            Some(Message::Move(Movement::Up))
+        }
         _ => None,
     }
 }
@@ -1047,9 +1596,17 @@ fn selection_after_query(current: &str, next: &str, selected: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use ::image::{Delay, Frame, Rgba, RgbaImage};
+
     use super::*;
 
     fn enter_event(repeat: bool) -> keyboard::Event {
+        enter_event_with(repeat, keyboard::Modifiers::default())
+    }
+
+    fn enter_event_with(repeat: bool, modifiers: keyboard::Modifiers) -> keyboard::Event {
         use keyboard::key::{Code, Named, Physical};
 
         keyboard::Event::KeyPressed {
@@ -1057,7 +1614,7 @@ mod tests {
             modified_key: keyboard::Key::Named(Named::Enter),
             physical_key: Physical::Code(Code::Enter),
             location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::default(),
+            modifiers,
             text: None,
             repeat,
         }
@@ -1087,6 +1644,15 @@ mod tests {
     }
 
     #[test]
+    fn shift_enter_activates_alt_once() {
+        assert!(matches!(
+            on_key(enter_event_with(false, keyboard::Modifiers::SHIFT)),
+            Some(Message::ActivateAlt)
+        ));
+        assert!(on_key(enter_event_with(true, keyboard::Modifiers::SHIFT)).is_none());
+    }
+
+    #[test]
     fn delete_removes_once_per_key_press() {
         assert!(matches!(on_key(delete_event(false)), Some(Message::Remove)));
         assert!(on_key(delete_event(true)).is_none());
@@ -1096,5 +1662,70 @@ mod tests {
     fn unchanged_query_keeps_selection_but_changed_query_resets_it() {
         assert_eq!(selection_after_query("clipboard", "clipboard", 2), 2);
         assert_eq!(selection_after_query("clipboard", "clip", 2), 0);
+    }
+
+    #[test]
+    fn grid_metrics_derive_four_default_columns_and_two_visible_rows() {
+        let metrics = grid_metrics(640.0, 8);
+        assert_eq!(metrics.columns, 4);
+        assert_eq!(metrics.visible_rows, 2);
+        assert!(metrics.cell_size > 0.0);
+    }
+
+    #[test]
+    fn grid_navigation_clamps_and_preserves_columns_when_possible() {
+        assert_eq!(grid_move(0, 11, 4, GridDirection::Left), 0);
+        assert_eq!(grid_move(3, 11, 4, GridDirection::Right), 4);
+        assert_eq!(grid_move(6, 11, 4, GridDirection::Down), 10);
+        assert_eq!(grid_move(10, 11, 4, GridDirection::Up), 6);
+        assert_eq!(grid_move(3, 11, 4, GridDirection::Up), 3);
+        assert_eq!(grid_move(8, 11, 4, GridDirection::Down), 8);
+    }
+
+    #[test]
+    fn frame_selection_uses_elapsed_time_modulo_total_duration() {
+        let delays = [
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(300),
+        ];
+        assert_eq!(frame_at_elapsed(Duration::ZERO, &delays), 0);
+        assert_eq!(frame_at_elapsed(Duration::from_millis(100), &delays), 1);
+        assert_eq!(frame_at_elapsed(Duration::from_millis(300), &delays), 2);
+        assert_eq!(frame_at_elapsed(Duration::from_millis(600), &delays), 0);
+        assert_eq!(frame_at_elapsed(Duration::from_millis(650), &delays), 0);
+    }
+
+    #[test]
+    fn generated_three_frame_gif_decodes_with_browser_delay_clamp() {
+        let source = [10, 40, 60].into_iter().enumerate().map(|(index, delay)| {
+            let color = [index as u8 * 70, 0, 255, 255];
+            Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, Rgba(color)),
+                0,
+                0,
+                Delay::from_saturating_duration(Duration::from_millis(delay)),
+            )
+        });
+        let mut encoded = Cursor::new(Vec::new());
+        {
+            let mut encoder = ::image::codecs::gif::GifEncoder::new(&mut encoded);
+            encoder.encode_frames(source).unwrap();
+        }
+        let decoder = ::image::codecs::gif::GifDecoder::new(BufReader::new(Cursor::new(
+            encoded.into_inner(),
+        )))
+        .unwrap();
+        let decoded = decode_animation(decoder, 8).unwrap();
+        assert_eq!(decoded.frames.len(), 3);
+        assert_eq!(
+            decoded.delays,
+            [
+                Duration::from_millis(100),
+                Duration::from_millis(40),
+                Duration::from_millis(60),
+            ]
+        );
+        assert_eq!(decoded.minimum_delay, Duration::from_millis(40));
     }
 }

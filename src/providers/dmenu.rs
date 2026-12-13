@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::ipc::DmenuSession;
 use crate::search::Matcher;
 
-use super::{Context, Effect, Icon, Item, MAX_MODE_ROWS, Mode, Provider};
+use super::{Context, Effect, Icon, Item, Layout, MAX_MODE_ROWS, Mode, Provider};
 
 pub const NAME: &str = "dmenu";
 const MAX_PROMPT_CHARS: usize = 32;
@@ -57,7 +57,12 @@ impl Provider for Dmenu {
                 }
             }
         };
-        Some(Mode { name: NAME, label })
+        Some(Mode {
+            name: NAME,
+            label,
+            layout: Layout::List,
+            placeholder: None,
+        })
     }
 
     fn list(&mut self, query: &str, _cx: &Context) -> Vec<Item> {
@@ -120,6 +125,8 @@ fn item(index: usize, line: &str, highlight: Vec<u32>) -> Item {
         kind: "",
         action: "Select",
         icon: Icon::None,
+        preview: None,
+        alt_action: None,
         score: 0.0,
     }
 }

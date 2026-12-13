@@ -140,6 +140,38 @@ target = "en"
 alt_target = "nl" # Used when the detected source is already the target.
 ```
 
+### GIFs
+
+Type `gif <query>` to search KLIPY without making a request from the main search, then
+press Enter to open the animated grid. Run `flint show gifs` to browse trending GIFs.
+Enter copies a share link; Shift+Enter copies the GIF file.
+
+Get an API key at [partner.klipy.com](https://partner.klipy.com), then configure:
+
+The recommended option is to store the key in a private file. Flint reads
+`~/.config/flint/klipy-api-key` by default:
+
+```sh
+mkdir -p ~/.config/flint
+install -m600 /dev/stdin ~/.config/flint/klipy-api-key
+```
+
+Home Manager settings are world-readable in the Nix store, so avoid putting a secret in
+`programs.flint.settings`. For sops-nix or agenix, point `api_key_file` at the secret path.
+An inline `api_key` remains available as an alternative outside world-readable configuration.
+
+```toml
+[extensions.gifs]
+# api_key_file = "/run/secrets/klipy" # sops-nix or agenix
+# api_key = "your-klipy-api-key"      # inline alternative
+content_filter = "medium" # off, low, medium, or high
+# locale = "US"           # ISO 3166 alpha-2
+# per_page = 24           # clamped to 8–50
+```
+
+`base_url` defaults to `https://api.klipy.com` and is mainly useful for local testing.
+KLIPY test keys are limited to 100 requests per hour.
+
 ### Web search
 
 Type a prefix and some text, such as `g flint launcher` or `gh wayland`. The built-in

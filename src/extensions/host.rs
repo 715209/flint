@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ pub struct ProcessItem {
     pub kind: Option<String>,
     pub action: Option<String>,
     pub icon: Option<String>,
+    pub preview: Option<String>,
+    pub alt_action: Option<String>,
     pub score: Option<f32>,
     #[serde(default)]
     pub confirm: bool,
@@ -168,6 +170,14 @@ struct CopyText {
     sensitive: bool,
 }
 
+#[derive(Deserialize)]
+struct CopyFile {
+    path: PathBuf,
+    mime: String,
+}
+
+const MAX_IMAGE_COPY_BYTES: u64 = 20 * 1024 * 1024;
+
 impl Host {
     pub fn new(
         manifest: &Manifest,
@@ -246,14 +256,16 @@ impl Host {
             .changed_generation
     }
 
-    pub fn activate(&mut self, key: &str) -> Option<String> {
+    pub fn activate(&mut self, key: &str, alt: bool) -> Option<String> {
         let sender = self.running.as_ref()?.sender.clone();
         let state = self.state.0.lock().expect("extension state lock poisoned");
         let done_count = state.done_count;
-        if sender
-            .send(json!({"type": "activate", "key": key}))
-            .is_err()
-        {
+        let message = if alt {
+            json!({"type": "activate", "key": key, "alt": true})
+        } else {
+            json!({"type": "activate", "key": key})
+        };
+        if sender.send(message).is_err() {
             return None;
         }
         let (state, _) = self
@@ -545,6 +557,19 @@ fn handle_line(
             notify.changed();
         }
         "copy" => {
+            if message.get("path").is_some() {
+                let copy: CopyFile = match serde_json::from_value(message) {
+                    Ok(copy) => copy,
+                    Err(error) => {
+                        eprintln!(
+                            "flint: malformed file copy message from extension {name}: {error}"
+                        );
+                        return;
+                    }
+                };
+                copy_image_file(copy);
+                return;
+            }
             let copy: CopyText = match serde_json::from_value(message) {
                 Ok(copy) => copy,
                 Err(error) => {
@@ -556,6 +581,56 @@ fn handle_line(
         }
         _ => {}
     }
+}
+
+fn valid_image_copy(path: &Path, mime: &str, size: u64) -> bool {
+    path.is_absolute()
+        && mime.strip_prefix("image/").is_some_and(|subtype| {
+            !subtype.is_empty()
+                && subtype
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+        })
+        && size <= MAX_IMAGE_COPY_BYTES
+}
+
+fn copy_image_file(copy: CopyFile) {
+    if !copy.path.is_absolute() {
+        return;
+    }
+    let mut file = match std::fs::File::open(&copy.path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "flint: cannot read extension copy file {}: {error}",
+                copy.path.display()
+            );
+            return;
+        }
+    };
+    let size = match file.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            eprintln!(
+                "flint: cannot inspect extension copy file {}: {error}",
+                copy.path.display()
+            );
+            return;
+        }
+    };
+    if !valid_image_copy(&copy.path, &copy.mime, size) {
+        return;
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    if Read::by_ref(&mut file)
+        .take(MAX_IMAGE_COPY_BYTES + 1)
+        .read_to_end(&mut data)
+        .is_err()
+        || data.len() as u64 > MAX_IMAGE_COPY_BYTES
+    {
+        return;
+    }
+    clipboard::copy(data, &copy.mime, false);
 }
 
 fn accept_results(state: &SharedState, generation: u64, id: u64, items: Vec<ProcessItem>) -> bool {
@@ -591,6 +666,8 @@ mod tests {
             kind: None,
             action: None,
             icon: None,
+            preview: None,
+            alt_action: None,
             score: None,
             confirm: false,
         }
@@ -677,6 +754,8 @@ mod tests {
             exec: Some(vec!["sh".into(), "-c".into(), "sleep 30 & exit 0".into()]),
             search: false,
             mode: false,
+            layout: crate::providers::Layout::List,
+            placeholder: None,
             commands: Vec::new(),
             settings: serde_json::json!({}),
         };
@@ -800,5 +879,30 @@ mod tests {
         let paths = std::env::split_paths(&path).collect::<Vec<_>>();
 
         assert_eq!(paths.first(), Some(&bundled_dir.join("lib")));
+    }
+
+    #[test]
+    fn image_copy_requires_absolute_path_image_mime_and_small_file() {
+        assert!(valid_image_copy(
+            Path::new("/tmp/preview.gif"),
+            "image/gif",
+            MAX_IMAGE_COPY_BYTES
+        ));
+        assert!(!valid_image_copy(Path::new("preview.gif"), "image/gif", 1));
+        assert!(!valid_image_copy(
+            Path::new("/tmp/preview.gif"),
+            "application/gif",
+            1
+        ));
+        assert!(!valid_image_copy(
+            Path::new("/tmp/preview.gif"),
+            "image/gif; charset=utf-8",
+            1
+        ));
+        assert!(!valid_image_copy(
+            Path::new("/tmp/preview.gif"),
+            "image/gif",
+            MAX_IMAGE_COPY_BYTES + 1
+        ));
     }
 }

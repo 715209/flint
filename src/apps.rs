@@ -649,7 +649,7 @@ fn resolve_icon(icon: &str, themes: &[String]) -> Option<PathBuf> {
     })
 }
 
-/// Decodes a PNG or SVG file into an `ICON_PX` square RGBA image.
+/// Decodes a raster image or SVG file into an `ICON_PX` square RGBA image.
 fn load_icon(path: &Path) -> Option<image::Handle> {
     let data = std::fs::read(path).ok()?;
     let is_svg = path
@@ -667,6 +667,72 @@ pub(crate) fn load_extension_icon(icon: &str, config: &Config) -> Option<image::
     let themes = icon_themes(config);
     let path = resolve_icon(icon, &themes)?;
     load_icon(&path)
+}
+
+pub(crate) fn load_extension_grid_icon(
+    icon: &str,
+    config: &Config,
+    max_edge: u32,
+) -> Option<image::Handle> {
+    let themes = icon_themes(config);
+    let path = resolve_icon(icon, &themes)?;
+    let data = std::fs::read(&path).ok()?;
+    let is_svg = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+    if is_svg {
+        rasterize_svg_grid(&data, &path, max_edge).or_else(|| rasterize_image_grid(&data, max_edge))
+    } else {
+        rasterize_image_grid(&data, max_edge).or_else(|| rasterize_svg_grid(&data, &path, max_edge))
+    }
+}
+
+fn grid_dimensions(width: f32, height: f32, max_edge: u32) -> Option<(u32, u32)> {
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let max_edge = max_edge.max(1) as f32;
+    let scale = (max_edge / width.max(height)).min(1.0);
+    Some((
+        (width * scale).ceil().clamp(1.0, max_edge) as u32,
+        (height * scale).ceil().clamp(1.0, max_edge) as u32,
+    ))
+}
+
+fn rasterize_image_grid(data: &[u8], max_edge: u32) -> Option<image::Handle> {
+    let source = ::image::load_from_memory(data).ok()?.into_rgba8();
+    let (width, height) = grid_dimensions(source.width() as f32, source.height() as f32, max_edge)?;
+    let resized = ::image::imageops::resize(
+        &source,
+        width,
+        height,
+        ::image::imageops::FilterType::CatmullRom,
+    );
+    Some(image::Handle::from_rgba(width, height, resized.into_raw()))
+}
+
+fn rasterize_svg_grid(data: &[u8], path: &Path, max_edge: u32) -> Option<image::Handle> {
+    use resvg::{tiny_skia, usvg};
+    let options = usvg::Options {
+        resources_dir: path.parent().map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(data, &options).ok()?;
+    let size = tree.size();
+    let (width, height) = grid_dimensions(size.width(), size.height(), max_edge)?;
+    let scale = (max_edge.max(1) as f32 / size.width().max(size.height())).min(1.0);
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for pixel in pixmap.pixels() {
+        let color = pixel.demultiply();
+        rgba.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+    }
+    Some(image::Handle::from_rgba(width, height, rgba))
 }
 
 /// The size and offset that fit `width`x`height` centered into the icon square.
@@ -1074,6 +1140,13 @@ mod tests {
         assert_eq!(pixel(&rgba, ICON_PX / 2, ICON_PX / 2), [0, 255, 0, 255]);
         assert_eq!(pixel(&rgba, 2, ICON_PX / 2)[3], 0);
         assert!(rasterize_png(b"not a png").is_none());
+    }
+
+    #[test]
+    fn grid_thumbnail_dimensions_preserve_aspect_and_cap_the_long_edge() {
+        assert_eq!(grid_dimensions(498.0, 280.0, 300), Some((300, 169)));
+        assert_eq!(grid_dimensions(56.0, 28.0, 300), Some((56, 28)));
+        assert_eq!(grid_dimensions(0.0, 20.0, 300), None);
     }
 
     #[test]

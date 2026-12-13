@@ -1,0 +1,7 @@
+name = "gifs"
+title = "GIFs"
+exec = ["flint-ext-gifs"]
+search = true
+mode = true
+layout = "grid"
+placeholder = "Search KLIPY"

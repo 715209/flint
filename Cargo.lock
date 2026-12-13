@@ -1161,6 +1161,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-ext-gifs"
+version = "0.1.0"
+dependencies = [
+ "flint-extension",
+ "rustls",
+ "serde_json",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "flint-ext-hello"
 version = "0.1.0"
 dependencies = [
@@ -4610,6 +4621,7 @@ dependencies = [
  "form_urlencoded",
  "idna",
  "percent-encoding",
+ "serde",
 ]
 
 [[package]]

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use iced::futures::StreamExt;
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::widget::{image, svg};
+use serde::Deserialize;
 
 use crate::compositor::Compositor;
 use crate::config::Config;
@@ -61,9 +62,19 @@ pub struct Item {
     /// Footer label for Enter, e.g. "Run", "Copy result".
     pub action: &'static str,
     pub icon: Icon,
+    pub preview: Option<std::path::PathBuf>,
+    pub alt_action: Option<&'static str>,
     /// Ranking against apps/windows in the main search (nucleo scores). Ignored
     /// in a mode, where `list` order is kept.
     pub score: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    List,
+    Grid,
 }
 
 #[derive(Clone)]
@@ -76,6 +87,8 @@ pub enum Icon {
 pub struct Mode<'a> {
     pub name: &'static str,
     pub label: Cow<'a, str>,
+    pub layout: Layout,
+    pub placeholder: Option<Cow<'a, str>>,
 }
 
 pub struct Context<'a> {
@@ -110,6 +123,11 @@ pub trait Provider: Send {
 
     /// Runs a row this provider produced.
     fn activate(&mut self, key: &str, cx: &Context) -> Effect;
+
+    /// Handles Shift+Enter for a row with an alternate action.
+    fn activate_alt(&mut self, _key: &str, _cx: &Context) -> Effect {
+        Effect::Stay
+    }
 
     /// Whether `remove` can delete this row (shows the Del hint).
     fn can_remove(&self, _key: &str) -> bool {
@@ -163,6 +181,8 @@ pub fn rank_mode(
             kind: item.kind,
             action: item.action,
             icon: item.icon,
+            preview: item.preview,
+            alt_action: item.alt_action,
         })
         .collect()
 }
@@ -178,6 +198,8 @@ mod tests {
             Some(Mode {
                 name: "ordered",
                 label: "Ordered".into(),
+                layout: Layout::List,
+                placeholder: None,
             })
         }
 
@@ -192,6 +214,8 @@ mod tests {
                     kind: "Test",
                     action: "Run",
                     icon: Icon::None,
+                    preview: None,
+                    alt_action: None,
                     score: 0.0,
                 })
                 .collect()

@@ -23,6 +23,10 @@ flint looks in, in order (a later directory with the same extension `name` wins)
 
 ## Manifest
 
+Modes use the list layout by default and show `Filter` as their input placeholder. Set
+`layout = "grid"` to display mode results as a grid, and set `placeholder` to customize
+the mode input text.
+
 ```toml
 name = "bluetooth"            # unique id: [a-z0-9-]+
 title = "Bluetooth"           # shown in the mode chip and the entry row
@@ -38,6 +42,10 @@ search = true
 # Own a mode. Entered from a row titled `title` in the main search, or with
 # `flint show <name>`.
 mode = true
+
+# Optional mode presentation settings. Defaults are "list" and "Filter".
+layout = "grid"
+placeholder = "Search KLIPY"
 
 # Static commands, matched by flint itself. No program runs until one is chosen.
 [[command]]
@@ -75,6 +83,7 @@ Extensions must exit when stdin closes.
 {"type":"init","protocol":1,"settings":{"target":"en"}}
 {"type":"query","id":7,"query":"air","mode":false}
 {"type":"activate","key":"dev_08_FF_44_51_9A_65"}
+{"type":"activate","key":"dev_08_FF_44_51_9A_65","alt":true}
 {"type":"shown"}
 ```
 
@@ -83,7 +92,9 @@ Extensions must exit when stdin closes.
   (`mode: false`), and inside the extension's mode (`mode: true`, `query` may be empty).
   `id` increases; only the latest matters. flint never waits for the answer: rows appear
   as soon as they arrive.
-- `activate` is sent when the user presses Enter on one of the extension's rows.
+- `activate` is sent when the user presses Enter on one of the extension's rows. When the
+  selected item has `alt_action`, Shift+Enter sends `"alt": true`; otherwise Shift+Enter
+  does nothing.
 - `shown` is sent each time the launcher opens. Use it to refresh cached state.
 
 flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends the bundled
@@ -97,6 +108,7 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
 {"type":"done","effect":"hide"}
 {"type":"changed"}
 {"type":"copy","text":"hunter2","sensitive":true}
+{"type":"copy","path":"/home/user/.cache/flint/gifs/hello-md.gif","mime":"image/gif"}
 ```
 
 - `results` answers `query` with the same `id`. Answers to older ids are dropped.
@@ -107,7 +119,8 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
 - `changed`: state changed on its own (a device connected, a song changed); flint
   re-sends the current query if the launcher is open.
 - `copy` puts `text` on the clipboard. With `sensitive: true` it is marked as a password
-  (`x-kde-passwordManagerHint: secret`), so clipboard history skips it.
+  (`x-kde-passwordManagerHint: secret`), so clipboard history skips it. Image copies may
+  instead specify an absolute `path` and `mime`; Flint accepts `image/*` files up to 20 MiB.
 
 ### Items
 
@@ -119,6 +132,8 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
   "kind": "Bluetooth",
   "action": "Disconnect",
   "icon": "audio-headphones",
+  "preview": "/home/user/.cache/flint/gifs/hello-sm.webp",
+  "alt_action": "Copy GIF",
   "score": 150,
   "confirm": false
 }
@@ -128,12 +143,19 @@ Only `key` and `title` are required.
 
 - `kind`: right-hand label; defaults to the extension's `title`.
 - `action`: footer label for Enter; defaults to `"Open"`.
-- `icon`: a freedesktop icon name or an absolute path to a PNG or SVG.
+- `icon`: a freedesktop icon name or an absolute path to a PNG, JPEG, or SVG.
+- `preview`: an absolute path to an animated GIF or WebP used as a selected grid-cell preview.
+- `alt_action`: a footer label for Shift+Enter. The extension handles this activation through
+  `activate_alt`; its default effect is to stay.
 - `score`: main search only. When omitted, flint fuzzy-matches `title` against the query
   and drops the item if it does not match, so a fixed list can be returned unchanged for
   every query. When present it is used as is; a good fuzzy match of a short word scores
   around 100 to 200. Inside a mode, rows keep the order they were sent in.
 - `confirm`: the first Enter only asks for a second one.
+
+Grid modes use square, cropped cells and keep the selected item title in the footer. The
+launcher decodes selected GIF/WebP previews off the UI thread; other items continue to show
+their `icon` thumbnails.
 
 ## Rust helper
 
