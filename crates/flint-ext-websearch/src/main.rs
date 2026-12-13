@@ -1,4 +1,8 @@
 use std::collections::HashMap;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use flint_extension::{Action, Effect, Extension, Handle, Item, Target, Value, open_url, run};
@@ -43,6 +47,7 @@ const ENGINES: &[(&str, &str, &str)] = &[
 ];
 const OPEN: &str = "open";
 const COPY_LINK: &str = "copy-link";
+const OPEN_PRIVATE: &str = "open-private";
 const SEARCH: &str = "search";
 const SEARCH_WITH: &str = "search-with";
 const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -109,6 +114,8 @@ struct WebSearch<Open> {
     default: String,
     open: Open,
     handle: Option<Handle>,
+    /// The command that opens a URL in a private window, once it is known.
+    private: Arc<Mutex<Option<Vec<String>>>>,
 }
 
 impl<Open> WebSearch<Open> {
@@ -118,6 +125,7 @@ impl<Open> WebSearch<Open> {
             default: String::new(),
             open,
             handle: None,
+            private: Arc::default(),
         };
         search.configure(settings);
         search
@@ -155,10 +163,113 @@ impl<Open> WebSearch<Open> {
     }
 }
 
+impl<Open> WebSearch<Open> {
+    fn private_command(&self) -> Option<Vec<String>> {
+        self.private
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Adds the private window action when there is a browser to open one.
+    fn with_private(&self, item: Item) -> Item {
+        if self.private_command().is_some() {
+            item.add_action(Action::new(OPEN_PRIVATE, "Open in Private Window"))
+        } else {
+            item
+        }
+    }
+}
+
+/// The option that makes a browser open a private window, by the browser's name.
+fn private_flag(browser: &str) -> Option<&'static str> {
+    let browser = browser.to_lowercase();
+    let named = |names: &[&str]| names.iter().any(|name| browser.contains(name));
+    if named(&["firefox", "librewolf", "zen", "floorp", "waterfox"]) {
+        Some("--private-window")
+    } else if named(&["edge"]) {
+        Some("--inprivate")
+    } else if named(&["chrom", "brave", "vivaldi", "opera"]) {
+        Some("--incognito")
+    } else {
+        None
+    }
+}
+
+/// The program a desktop entry runs: the first word of its first `Exec` line.
+fn exec_program(entry: &str) -> Option<String> {
+    let exec = entry
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))?
+        .trim();
+    let program = match exec.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => exec.split_whitespace().next()?,
+    };
+    (!program.is_empty()).then(|| program.to_owned())
+}
+
+/// The default browser with its private window option, when it is a browser known to
+/// have one.
+fn default_browser_private_command() -> Option<Vec<String>> {
+    let output = Command::new("xdg-settings")
+        .args(["get", "default-web-browser"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let id = String::from_utf8(output.stdout).ok()?;
+    let id = id.trim();
+    let flag = private_flag(id)?;
+    let home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")));
+    let dirs =
+        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    let entry = home
+        .into_iter()
+        .chain(dirs.split(':').map(PathBuf::from))
+        .find_map(|dir| std::fs::read_to_string(dir.join("applications").join(id)).ok())?;
+    Some(vec![exec_program(&entry)?, flag.to_owned()])
+}
+
+fn open_private(command: &[String], url: &str) {
+    let Some((program, args)) = command.split_first() else {
+        return;
+    };
+    let child = Command::new(program)
+        .args(args)
+        .arg(url)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(error) = child.and_then(|mut child| child.wait()) {
+        eprintln!("flint-ext-websearch: cannot open a private window: {error}");
+    }
+}
+
 impl<Open: FnOnce(&str) + Clone + Send + 'static> Extension for WebSearch<Open> {
     fn init(&mut self, settings: &Value, handle: Handle) {
         self.configure(settings);
         self.handle = Some(handle);
+        let configured: Option<Vec<String>> = settings
+            .get("private_command")
+            .and_then(Value::as_array)
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(|word| word.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .filter(|command: &Vec<String>| !command.is_empty());
+        let private = Arc::clone(&self.private);
+        // Asking for the default browser runs a shell script; keep it off the query thread.
+        thread::spawn(move || {
+            let command = configured.or_else(default_browser_private_command);
+            *private.lock().unwrap_or_else(|e| e.into_inner()) = command;
+        });
     }
 
     fn query(&mut self, query: &str, mode: bool) -> Vec<Item> {
@@ -171,17 +282,19 @@ impl<Open: FnOnce(&str) + Clone + Send + 'static> Extension for WebSearch<Open> 
             && !terms.trim().is_empty()
         {
             let terms = terms.trim();
-            return vec![search_item(
+            let item = search_item(
                 template,
                 terms,
                 format!("Search {name} for “{terms}”"),
                 10000.0,
-            )];
+            );
+            return vec![self.with_private(item)];
         }
 
         // Searching for anything else is an action of the text row.
         direct_url(query)
             .map(|url| web_item(url, format!("Open {query}"), "Open").score(10000.0))
+            .map(|item| self.with_private(item))
             .into_iter()
             .collect()
     }
@@ -226,6 +339,13 @@ impl<Open: FnOnce(&str) + Clone + Send + 'static> Extension for WebSearch<Open> 
                 if let Some(handle) = &self.handle {
                     handle.copy(key, false);
                 }
+            }
+            OPEN_PRIVATE => {
+                let Some(command) = self.private_command() else {
+                    return Effect::Stay;
+                };
+                let url = key.to_owned();
+                thread::spawn(move || open_private(&command, &url));
             }
             _ => return Effect::Stay,
         }
@@ -361,6 +481,52 @@ mod tests {
         assert_eq!(targets[0], Target::new("ddg", "DuckDuckGo").detail("ddg"));
         assert_eq!(targets[1].title, "crates.io");
         assert!(ext.text_targets("search", "hi").is_empty());
+    }
+
+    #[test]
+    fn private_window_needs_a_known_browser() {
+        assert_eq!(private_flag("firefox.desktop"), Some("--private-window"));
+        assert_eq!(private_flag("zen-beta.desktop"), Some("--private-window"));
+        assert_eq!(
+            private_flag("chromium-browser.desktop"),
+            Some("--incognito")
+        );
+        assert_eq!(private_flag("brave-browser.desktop"), Some("--incognito"));
+        assert_eq!(private_flag("microsoft-edge.desktop"), Some("--inprivate"));
+        assert_eq!(private_flag("org.kde.dolphin.desktop"), None);
+
+        let entry = "[Desktop Entry]\nName=Firefox\nExec=firefox --name firefox %U\n";
+        assert_eq!(exec_program(entry).as_deref(), Some("firefox"));
+        let quoted = "Exec=\"/opt/my browser/run\" %u\n";
+        assert_eq!(exec_program(quoted).as_deref(), Some("/opt/my browser/run"));
+        assert_eq!(exec_program("Name=None\n"), None);
+    }
+
+    #[test]
+    fn the_private_window_action_shows_once_a_command_is_known() {
+        let mut ext = extension("{}");
+        let labels = |ext: &mut WebSearch<_>| -> Vec<String> {
+            ext.query("g hi", false)[0]
+                .actions
+                .iter()
+                .map(|action| action.label.clone())
+                .collect()
+        };
+        assert_eq!(labels(&mut ext), ["Search", "Copy link"]);
+        assert!(matches!(
+            ext.run_action("https://example.com", OPEN_PRIVATE),
+            Effect::Stay
+        ));
+
+        *ext.private.lock().unwrap() = Some(vec!["true".into()]);
+        assert_eq!(
+            labels(&mut ext),
+            ["Search", "Copy link", "Open in Private Window"]
+        );
+        assert!(matches!(
+            ext.run_action("https://example.com", OPEN_PRIVATE),
+            Effect::Hide
+        ));
     }
 
     #[test]
