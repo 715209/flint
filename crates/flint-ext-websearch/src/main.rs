@@ -196,17 +196,48 @@ fn private_flag(browser: &str) -> Option<&'static str> {
     }
 }
 
-/// The program a desktop entry runs: the first word of its first `Exec` line.
-fn exec_program(entry: &str) -> Option<String> {
+/// The command a desktop entry runs: its first `Exec` line without the field codes, so a
+/// wrapper such as `flatpak run <app>` stays whole.
+fn exec_command(entry: &str) -> Option<Vec<String>> {
     let exec = entry
         .lines()
         .find_map(|line| line.strip_prefix("Exec="))?
         .trim();
-    let program = match exec.strip_prefix('"') {
-        Some(quoted) => quoted.split('"').next()?,
-        None => exec.split_whitespace().next()?,
-    };
-    (!program.is_empty()).then(|| program.to_owned())
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' if quoted => word.extend(chars.next()),
+            c if c.is_whitespace() && !quoted => {
+                if started || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                started = false;
+            }
+            c => word.push(c),
+        }
+    }
+    if started || !word.is_empty() {
+        words.push(word);
+    }
+    words.retain(|word| !is_field_code(word));
+    // Flatpak marks where the files go with `@@u … @@`.
+    words.retain(|word| !word.starts_with("@@"));
+    (!words.first()?.is_empty()).then_some(words)
+}
+
+fn is_field_code(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next() == Some('%')
+        && chars.next().is_some_and(char::is_alphabetic)
+        && chars.next().is_none()
 }
 
 /// The default browser with its private window option, when it is a browser known to
@@ -230,7 +261,9 @@ fn default_browser_private_command() -> Option<Vec<String>> {
         .into_iter()
         .chain(dirs.split(':').map(PathBuf::from))
         .find_map(|dir| std::fs::read_to_string(dir.join("applications").join(id)).ok())?;
-    Some(vec![exec_program(&entry)?, flag.to_owned()])
+    let mut command = exec_command(&entry)?;
+    command.push(flag.to_owned());
+    Some(command)
 }
 
 fn open_private(command: &[String], url: &str) {
@@ -496,10 +529,25 @@ mod tests {
         assert_eq!(private_flag("org.kde.dolphin.desktop"), None);
 
         let entry = "[Desktop Entry]\nName=Firefox\nExec=firefox --name firefox %U\n";
-        assert_eq!(exec_program(entry).as_deref(), Some("firefox"));
+        assert_eq!(
+            exec_command(entry).unwrap(),
+            ["firefox", "--name", "firefox"]
+        );
         let quoted = "Exec=\"/opt/my browser/run\" %u\n";
-        assert_eq!(exec_program(quoted).as_deref(), Some("/opt/my browser/run"));
-        assert_eq!(exec_program("Name=None\n"), None);
+        assert_eq!(exec_command(quoted).unwrap(), ["/opt/my browser/run"]);
+        let flatpak = "Exec=/usr/bin/flatpak run --branch=stable --command=firefox --file-forwarding org.mozilla.firefox @@u %u @@\n";
+        assert_eq!(
+            exec_command(flatpak).unwrap(),
+            [
+                "/usr/bin/flatpak",
+                "run",
+                "--branch=stable",
+                "--command=firefox",
+                "--file-forwarding",
+                "org.mozilla.firefox"
+            ]
+        );
+        assert_eq!(exec_command("Name=None\n"), None);
     }
 
     #[test]
