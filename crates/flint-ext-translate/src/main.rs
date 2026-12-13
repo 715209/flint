@@ -322,6 +322,8 @@ impl Extension for Translate {
 }
 
 fn main() {
+    #[expect(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     run(Translate::default());
 }
 
