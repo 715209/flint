@@ -40,12 +40,18 @@ struct Settings {
 
 impl Settings {
     fn from_value(value: &Value) -> Self {
-        let api_key = value
-            .get("api_key")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        Self::from_value_with_paths(value, &config_home, &home)
+    }
+
+    fn from_value_with_paths(value: &Value, config_home: &Path, home: &Path) -> Self {
+        let api_key = resolve_api_key(value, config_home, home);
         let content_filter = value
             .get("content_filter")
             .and_then(JsonValue::as_str)
@@ -78,6 +84,58 @@ impl Settings {
             base_url,
         }
     }
+}
+
+fn resolve_api_key(value: &Value, config_home: &Path, home: &Path) -> Option<String> {
+    if let Some(key) = value
+        .get("api_key")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        return Some(key.to_owned());
+    }
+
+    let explicit_path = value
+        .get("api_key_file")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let (path, is_explicit) = if let Some(file) = explicit_path {
+        let path = if let Some(file) = file.strip_prefix("~/") {
+            if !home.is_absolute() {
+                return None;
+            }
+            home.join(file)
+        } else {
+            PathBuf::from(file)
+        };
+        if !path.is_absolute() {
+            return None;
+        }
+        (path, true)
+    } else {
+        let config_home = if config_home.is_absolute() {
+            config_home.to_path_buf()
+        } else if home.is_absolute() {
+            home.join(".config")
+        } else {
+            return None;
+        };
+        (config_home.join("flint/klipy-api-key"), false)
+    };
+
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(_) => {
+            if is_explicit {
+                eprintln!("Could not read KLIPY API key file: {}", path.display());
+            }
+            return None;
+        }
+    };
+    let key = contents.trim();
+    (!key.is_empty()).then(|| key.to_owned())
 }
 
 #[derive(Clone, Default)]
@@ -502,7 +560,7 @@ impl Gifs {
 
 fn missing_key_item() -> Item {
     Item::new("missing-api-key", "Add a KLIPY API key")
-        .detail("Set extensions.gifs.api_key in your flint config")
+        .detail("Put your KLIPY key in ~/.config/flint/klipy-api-key")
         .kind("GIFs")
 }
 
@@ -1099,6 +1157,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "flint-ext-gifs-key-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     const FULL_FIXTURE: &str = r#"
         {
@@ -1237,8 +1321,105 @@ mod tests {
         assert_eq!(item.title, "Add a KLIPY API key");
         assert_eq!(
             item.detail,
-            "Set extensions.gifs.api_key in your flint config"
+            "Put your KLIPY key in ~/.config/flint/klipy-api-key"
         );
+    }
+
+    #[test]
+    fn reads_and_trims_explicit_api_key_file() {
+        let temp_dir = TestDir::new();
+        let file = temp_dir.path().join("klipy-key");
+        fs::write(&file, " key\n").unwrap();
+        let value = json!({"api_key_file": file.to_string_lossy().into_owned()});
+
+        assert_eq!(
+            resolve_api_key(&value, temp_dir.path(), temp_dir.path()),
+            Some("key".into())
+        );
+    }
+
+    #[test]
+    fn inline_api_key_takes_precedence_over_file() {
+        let temp_dir = TestDir::new();
+        let file = temp_dir.path().join("klipy-key");
+        fs::write(&file, "file-key").unwrap();
+        let value = json!({
+            "api_key": " inline-key ",
+            "api_key_file": file.to_string_lossy().into_owned()
+        });
+
+        assert_eq!(
+            resolve_api_key(&value, temp_dir.path(), temp_dir.path()),
+            Some("inline-key".into())
+        );
+    }
+
+    #[test]
+    fn missing_explicit_api_key_file_returns_none() {
+        let temp_dir = TestDir::new();
+        let config_home = temp_dir.path().join("config");
+        let default_key = config_home.join("flint/klipy-api-key");
+        fs::create_dir_all(default_key.parent().unwrap()).unwrap();
+        fs::write(default_key, "default-key").unwrap();
+        let missing_file = temp_dir.path().join("missing-key");
+        let value = json!({"api_key_file": missing_file.to_string_lossy().into_owned()});
+
+        assert_eq!(resolve_api_key(&value, &config_home, temp_dir.path()), None);
+    }
+
+    #[test]
+    fn reads_default_api_key_from_config_home() {
+        let temp_dir = TestDir::new();
+        let config_home = temp_dir.path().join("config");
+        let key_file = config_home.join("flint/klipy-api-key");
+        fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+        fs::write(key_file, " default-key\n").unwrap();
+
+        assert_eq!(
+            resolve_api_key(&json!({}), &config_home, temp_dir.path()),
+            Some("default-key".into())
+        );
+    }
+
+    #[test]
+    fn reads_api_key_file_from_home_config_when_config_home_is_relative() {
+        let temp_dir = TestDir::new();
+        let home = temp_dir.path().join("home");
+        let key_file = home.join(".config/flint/klipy-api-key");
+        fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+        fs::write(key_file, "home-key").unwrap();
+
+        assert_eq!(
+            resolve_api_key(&json!({}), Path::new("relative-config"), &home),
+            Some("home-key".into())
+        );
+    }
+
+    #[test]
+    fn expands_tilde_in_api_key_file_path() {
+        let temp_dir = TestDir::new();
+        let home = temp_dir.path().join("home");
+        let key_file = home.join("secrets/klipy");
+        fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+        fs::write(key_file, "tilde-key").unwrap();
+        let value = json!({"api_key_file": "~/secrets/klipy"});
+
+        assert_eq!(
+            resolve_api_key(&value, temp_dir.path(), &home),
+            Some("tilde-key".into())
+        );
+    }
+
+    #[test]
+    fn ignores_relative_api_key_file_path() {
+        let temp_dir = TestDir::new();
+        let config_home = temp_dir.path().join("config");
+        let default_key = config_home.join("flint/klipy-api-key");
+        fs::create_dir_all(default_key.parent().unwrap()).unwrap();
+        fs::write(default_key, "default-key").unwrap();
+        let value = json!({"api_key_file": "relative/klipy-key"});
+
+        assert_eq!(resolve_api_key(&value, &config_home, temp_dir.path()), None);
     }
 
     #[test]
@@ -1289,16 +1470,23 @@ mod tests {
 
     #[test]
     fn validates_settings_defaults_and_filter_options() {
-        let settings = Settings::from_value(&json!({}));
+        let temp_dir = TestDir::new();
+        let config_home = temp_dir.path().join("config");
+        let home = temp_dir.path().join("home");
+        let settings = Settings::from_value_with_paths(&json!({}), &config_home, &home);
         assert_eq!(settings.per_page, 24);
         assert_eq!(settings.content_filter, "medium");
         assert_eq!(settings.base_url, DEFAULT_BASE_URL);
         assert_eq!(settings.api_key, None);
-        let settings = Settings::from_value(&json!({
-            "content_filter": "invalid",
-            "per_page": 1,
-            "locale": "eng"
-        }));
+        let settings = Settings::from_value_with_paths(
+            &json!({
+                "content_filter": "invalid",
+                "per_page": 1,
+                "locale": "eng"
+            }),
+            &config_home,
+            &home,
+        );
         assert_eq!(settings.content_filter, "medium");
         assert_eq!(settings.per_page, 8);
         assert_eq!(settings.locale, None);
