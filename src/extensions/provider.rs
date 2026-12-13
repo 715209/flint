@@ -219,7 +219,13 @@ impl ExtensionProvider {
             return Effect::Stay;
         }
         match self.host.as_mut().and_then(|host| host.activate(item_key)) {
-            Some(effect) => self.map_effect(&effect),
+            Some(effect) => {
+                let effect = self.map_effect(&effect);
+                if matches!(effect, Effect::Stay) {
+                    self.last_sent = None;
+                }
+                effect
+            }
             None => Effect::Hide,
         }
     }
@@ -595,5 +601,8 @@ mod tests {
             provider.activate(&ExtensionProvider::item_key("hello-result"), &context),
             Effect::Stay
         ));
+        assert!(provider.last_sent.is_none());
+        provider.search("hello", &context);
+        assert_eq!(provider.host.as_ref().unwrap().latest_id(), 2);
     }
 }
