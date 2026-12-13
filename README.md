@@ -1,2 +1,71 @@
 # flint
 Fast Spotlight-style application launcher for Wayland, written in Rust
+
+## Install on NixOS
+
+Try it without installing (start the daemon, then toggle it from another terminal):
+
+```sh
+nix run github:715209/flint -- daemon
+nix run github:715209/flint -- toggle
+```
+
+### Home Manager
+
+Add the flake as an input and import the module:
+
+```nix
+{
+  inputs.flint = {
+    url = "github:715209/flint";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+}
+```
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.flint.homeManagerModules.default ];
+
+  programs.flint = {
+    enable = true;
+    # Written to ~/.config/flint/config.toml; see config.example.toml.
+    settings = {
+      theme = "dark";
+      accent = "#7fc8ff";
+      terminal = "alacritty -e";
+    };
+  };
+}
+```
+
+This installs `flint` and starts `flint daemon` as the systemd user service
+`flint.service` with the graphical session. Without Home Manager, add
+`inputs.flint.packages.${pkgs.stdenv.hostPlatform.system}.default` to your packages and start
+`flint daemon` from your compositor.
+
+### niri
+
+```kdl
+binds {
+    Mod+D { spawn "flint" "toggle"; }
+}
+```
+
+## Usage
+
+`flint daemon` is the resident process; `flint toggle`, `flint show`, `flint hide` and
+`flint quit` control it over a Unix socket at `$XDG_RUNTIME_DIR/flint.sock`.
+
+## Configuration
+
+flint reads `~/.config/flint/config.toml` each time it is shown. See
+[`config.example.toml`](config.example.toml) for the options and their defaults.
+
+## Development
+
+```sh
+nix develop
+cargo run -- daemon
+```
