@@ -471,7 +471,8 @@ mod tests {
             assert!(parse_query(input, false, "en").is_none(), "{input}");
         }
         assert!(parse_query("good morning", true, "nl") == query("good morning", "nl"));
-        assert!(parse_query("tr:de hallo", true, "nl") == query("tr:de hallo", "nl"));
+        assert!(parse_query("tr:de hallo", true, "nl") == query("hallo", "de"));
+        assert!(parse_query("tr:! hallo", true, "nl") == query("tr:! hallo", "nl"));
         assert!(parse_query("  ", true, "en").is_none());
     }
 
