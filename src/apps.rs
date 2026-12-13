@@ -1113,7 +1113,9 @@ mod tests {
             exec: vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "ps -o sid= -p $$ > \"$0.tmp\" && mv \"$0.tmp\" \"$0\"".into(),
+                // No `ps`: it is missing from the Nix build sandbox.
+                "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $sid > \"$0.tmp\" && mv \"$0.tmp\" \"$0\""
+                    .into(),
                 out.to_string_lossy().into_owned(),
             ],
             terminal: false,
