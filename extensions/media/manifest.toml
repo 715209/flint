@@ -1,0 +1,5 @@
+name = "media"
+title = "Media"
+exec = ["python3", "main.py"]
+search = true
+mode = true

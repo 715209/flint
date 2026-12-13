@@ -84,6 +84,13 @@ flint reads `~/.config/flint/config.toml` each time it is shown. See
 See the [extension guide](docs/extensions.md) for the manifest, JSON-lines protocol, and
 Python helper.
 
+### Media
+
+Media uses `playerctl` from your PATH to control Spotify and other MPRIS players.
+Search for actions such as `pause spotify` or `skip`, or run `flint show media` to see
+the current track, control playback and shuffle, or switch players. Media has no
+extension-specific settings.
+
 ## Development
 
 ```sh
