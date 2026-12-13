@@ -91,7 +91,7 @@ main search. Toggle the adapter's power, or connect and disconnect paired device
 You can also search for a paired device by name directly from main search. Connected
 devices show their battery level when BlueZ reports it.
 
-Requires BlueZ and `busctl` on the system. There are no `[extensions.bluetooth]` settings.
+Requires BlueZ on the system bus. There are no `[extensions.bluetooth]` settings.
 
 ## Development
 

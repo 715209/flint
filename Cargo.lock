@@ -1111,6 +1111,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-ext-bluetooth"
+version = "0.1.0"
+dependencies = [
+ "flint-extension",
+ "zbus",
+]
+
+[[package]]
 name = "flint-ext-hello"
 version = "0.1.0"
 dependencies = [
