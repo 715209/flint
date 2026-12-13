@@ -2,6 +2,7 @@ import queue
 import subprocess
 import threading
 from dataclasses import dataclass
+from time import monotonic
 
 from flint_extension import Extension
 
@@ -12,6 +13,7 @@ METADATA_FORMAT = SEPARATOR.join(
     ("{{title}}", "{{artist}}", "{{album}}", STATUS_FORMAT)
 )
 POLL_INTERVAL = 1
+POLL_WINDOW = 60
 CONTROLS = {
     "play": ("Play", "media-playback-start"),
     "pause": ("Pause", "media-playback-pause"),
@@ -89,10 +91,11 @@ def control(scope, command, player, title=None, detail=""):
 
 
 class Media(Extension):
-    def __init__(self):
+    def __init__(self, *, clock=monotonic):
         self._state = None
         self._selected = None
         self._requests = queue.Queue()
+        self._clock = clock
 
     def on_init(self, settings):
         threading.Thread(target=self._work, daemon=True).start()
@@ -102,13 +105,19 @@ class Media(Extension):
 
     def _work(self):
         self._refresh()
+        poll_until = self._clock()
         while True:
+            remaining = poll_until - self._clock()
+            timeout = min(POLL_INTERVAL, remaining) if remaining > 0 else None
             try:
-                request = self._requests.get(timeout=POLL_INTERVAL)
+                request = self._requests.get(timeout=timeout)
             except queue.Empty:
-                request = None
-            if request is not None:
-                self._perform(*request)
+                if self._clock() >= poll_until:
+                    continue
+            else:
+                poll_until = self._clock() + POLL_WINDOW
+                if request is not None:
+                    self._perform(*request)
             self._refresh()
 
     def _refresh(self):

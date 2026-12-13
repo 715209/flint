@@ -1,12 +1,16 @@
+import queue
 import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-from main import METADATA_FORMAT, SEPARATOR, STATUS_FORMAT, Media, Playback, parse_metadata, player_label
+from main import (
+    METADATA_FORMAT, POLL_INTERVAL, POLL_WINDOW, SEPARATOR, STATUS_FORMAT,
+    Media, Playback, parse_metadata, player_label,
+)
 
 
 def output(*fields):
@@ -52,6 +56,52 @@ class MediaTests(unittest.TestCase):
             Mock(stdout=output("Song", "Artist", "Album", status, shuffle, "0.55")),
         ]
         self.media._refresh()
+
+    def test_worker_stops_polling_when_idle_and_resumes_on_requests(self):
+        clock = Mock(return_value=0)
+        media = Media(clock=clock)
+        worker = Mock()
+        requests = media._requests
+        media._requests = worker.requests
+        media._refresh = worker.refresh
+        media._perform = worker.perform
+        steps = iter([
+            (100, media.on_shown),
+            (100 + POLL_INTERVAL, None),
+            (100 + POLL_WINDOW - 0.5, None),
+            (100 + POLL_WINDOW, None),
+            (200, lambda: media.on_activate("mode:next:spotify")),
+        ])
+
+        def get(*, timeout):
+            now, event = next(steps)
+            clock.return_value = now
+            if event is None:
+                raise queue.Empty
+            event()
+            return requests.get_nowait()
+
+        worker.requests.put.side_effect = requests.put
+        worker.requests.get.side_effect = get
+        with self.assertRaises(StopIteration):
+            media._work()
+
+        self.assertEqual(worker.mock_calls, [
+            call.refresh(),
+            call.requests.get(timeout=None),
+            call.requests.put(None),
+            call.refresh(),
+            call.requests.get(timeout=POLL_INTERVAL),
+            call.refresh(),
+            call.requests.get(timeout=POLL_INTERVAL),
+            call.refresh(),
+            call.requests.get(timeout=0.5),
+            call.requests.get(timeout=None),
+            call.requests.put(("next", "spotify")),
+            call.perform("next", "spotify"),
+            call.refresh(),
+            call.requests.get(timeout=POLL_INTERVAL),
+        ])
 
     def test_playing_main_search_rows_use_titles_not_scores(self):
         self.refresh()
