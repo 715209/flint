@@ -22,7 +22,8 @@ if [ -n "$NIRI_SOCKET" ]; then
 elif [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]; then
     exec hyprctl dispatch exit
 else
-    exec loginctl terminate-session "$XDG_SESSION_ID"
+    sid="${XDG_SESSION_ID:-$(loginctl show-user "$USER" -p Display --value)}"
+    exec loginctl terminate-session "$sid"
 fi
 ''']
 confirm = true
