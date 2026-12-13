@@ -119,6 +119,19 @@ flint reads `~/.config/flint/config.toml` each time it is shown. See
 See the [extension guide](docs/extensions.md) for the manifest, JSON-lines protocol, and
 Python helper.
 
+### Translate
+
+Type `tr <text>` in main search, or use `tr:<language-code> <text>` to pick a target
+for one query (for example, `tr:de good morning`). Open Translate mode with
+`flint show translate` to translate without a prefix. Only those translation queries
+are sent to Google Translate. Press Enter on a translation to copy it and close flint.
+
+```toml
+[extensions.translate]
+target = "en"
+alt_target = "nl" # Used when the detected source is already the target.
+```
+
 ### Web search
 
 Type a prefix and some text, such as `g flint launcher` or `gh wayland`. The built-in
