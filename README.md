@@ -84,6 +84,12 @@ flint reads `~/.config/flint/config.toml` each time it is shown. See
 See the [extension guide](docs/extensions.md) for the manifest, JSON-lines protocol, and
 Python helper.
 
+### Power
+
+Search for `lock`, `sleep`, `log out`, `restart`, `power off`, or
+`reboot to firmware`. Log out, reboot, shutdown, and reboot to firmware require a
+second Enter to confirm. Power runs no background process and has no settings.
+
 ## Development
 
 ```sh
