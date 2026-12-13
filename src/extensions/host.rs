@@ -67,7 +67,7 @@ pub struct Host {
 }
 
 struct RunningProcess {
-    child: Child,
+    child: Option<Child>,
     pid: u32,
     alive: Arc<AtomicBool>,
     sender: mpsc::Sender<Value>,
@@ -85,23 +85,66 @@ struct SpawnContext {
 
 impl Drop for RunningProcess {
     fn drop(&mut self) {
-        let process_group = -(self.pid as i32);
-        let child_running = !matches!(self.child.try_wait(), Ok(Some(_)));
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let pid = self.pid as i32;
         unsafe {
-            libc::kill(process_group, libc::SIGTERM);
+            libc::kill(-pid, libc::SIGTERM);
         }
         let alive = self.alive.clone();
-        let pid = self.pid as i32;
-        let _ = std::thread::Builder::new()
+        let worker_alive = alive.clone();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (child_sender, child_receiver) = mpsc::sync_channel(1);
+        let stop_thread = std::thread::Builder::new()
             .name("flint-extension-stop".into())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(500));
-                if child_running || alive.load(Ordering::Acquire) {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+                if let Ok(child) = child_receiver.recv() {
+                    stop_child(child, pid, worker_alive, deadline);
                 }
             });
+        match stop_thread {
+            Ok(_) => {
+                if let Err(error) = child_sender.send(child) {
+                    stop_child(error.0, pid, alive, deadline);
+                }
+            }
+            Err(error) => {
+                eprintln!("flint: cannot start extension stop thread for pid {pid}: {error}");
+                stop_child(child, pid, alive, deadline);
+            }
+        }
+    }
+}
+
+fn stop_child(mut child: Child, pid: i32, alive: Arc<AtomicBool>, deadline: Instant) {
+    loop {
+        let child_exited = match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!("flint: cannot check extension process {pid} while stopping: {error}");
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                break;
+            }
+        };
+        if child_exited && !alive.load(Ordering::Acquire) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            if !child_exited || alive.load(Ordering::Acquire) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Err(error) = child.wait() {
+        eprintln!("flint: cannot reap extension process {pid}: {error}");
     }
 }
 
@@ -231,17 +274,19 @@ impl Host {
     }
 
     fn ensure_running(&mut self) {
-        let running = self
-            .running
-            .as_mut()
-            .is_some_and(|process| match process.child.try_wait() {
-                Ok(None) => process.alive.load(Ordering::Acquire),
-                Ok(Some(_)) => false,
-                Err(error) => {
-                    eprintln!("flint: cannot check extension {}: {error}", self.name);
-                    false
-                }
-            });
+        let running = self.running.as_mut().is_some_and(|process| {
+            process
+                .child
+                .as_mut()
+                .is_some_and(|child| match child.try_wait() {
+                    Ok(None) => process.alive.load(Ordering::Acquire),
+                    Ok(Some(_)) => false,
+                    Err(error) => {
+                        eprintln!("flint: cannot check extension {}: {error}", self.name);
+                        false
+                    }
+                })
+        });
         if running {
             return;
         }
@@ -339,7 +384,7 @@ fn spawn(
         .name(format!("flint-ext-read-{name}"))
         .spawn(move || reader_loop(stdout, name, generation, state, notify, icons, reader_alive))?;
     Ok(RunningProcess {
-        child,
+        child: Some(child),
         pid,
         alive,
         sender,
@@ -608,6 +653,8 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .child
+                .as_mut()
+                .unwrap()
                 .try_wait()
                 .unwrap()
                 .is_some()
@@ -625,6 +672,56 @@ mod tests {
         host.last_spawn = Some(Instant::now() - RESTART_INTERVAL);
         host.ensure_running();
         assert_ne!(host.running.as_ref().unwrap().pid, first_pid);
+    }
+
+    #[test]
+    fn dropping_running_process_reaps_an_exited_child() {
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let wait_result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(wait_result, 0);
+
+        drop(RunningProcess {
+            child: Some(child),
+            pid,
+            alive: Arc::new(AtomicBool::new(false)),
+            sender: mpsc::channel().0,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let wait_result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if wait_result == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+                break;
+            }
+            assert!(Instant::now() < deadline, "extension child was not reaped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
