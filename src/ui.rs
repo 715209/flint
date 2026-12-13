@@ -50,7 +50,11 @@ const CARD_PADDING: f32 = 12.0;
 const HINTS_HEIGHT: f32 = 28.0;
 /// Space between the tiles and the list below them.
 const LIST_GAP: f32 = 12.0;
-const PANEL_RADIUS: f32 = 14.0;
+const PANEL_RADIUS: f32 = 22.0;
+// Concentric with the panel: its radius less the padding between the two edges.
+const TILE_RADIUS: f32 = PANEL_RADIUS - CARD_PADDING;
+/// Corner radius of a list row, and of a grid cell and the image in it.
+const ROW_RADIUS: f32 = PANEL_RADIUS - LIST_PADDING;
 /// Height of the "No results" line that stands in for an empty list.
 const EMPTY_HEIGHT: f32 = 42.0;
 /// Transparent space around the panel that the shadow is drawn into.
@@ -1313,7 +1317,7 @@ impl Flint {
             .padding(CARD_PADDING)
             .style(move |_| container::Style {
                 background: focused.then_some(Background::Color(p.selected)),
-                border: border::rounded(10)
+                border: border::rounded(TILE_RADIUS)
                     .color(if focused { p.accent } else { p.border })
                     .width(1),
                 ..Default::default()
@@ -1370,7 +1374,7 @@ impl Flint {
                             .align_y(Alignment::Center)
                             .style(move |_| container::Style {
                                 background: selected.then_some(Background::Color(p.selected)),
-                                border: border::rounded(7),
+                                border: border::rounded(ROW_RADIUS),
                                 ..Default::default()
                             }),
                     )
@@ -1405,7 +1409,7 @@ impl Flint {
                     .height(ROW_HEIGHT)
                     .style(move |_| container::Style {
                         background: Some(Background::Color(p.selected)),
-                        border: border::rounded(7),
+                        border: border::rounded(ROW_RADIUS),
                         ..Default::default()
                     }),
             )
@@ -1473,11 +1477,15 @@ impl Flint {
                 }),
             _ => None,
         };
+        // An image fills its cell and is rounded and anti-aliased itself; a hairline frame on
+        // its edge would only let stray image pixels show beside it.
+        let pictured = preview.is_some() || matches!(row.icon, Icon::Image(_));
         let icon: Element<'_, Message> = if let Some(handle) = preview {
             image(handle)
                 .width(cell_size)
                 .height(cell_size)
                 .content_fit(iced::ContentFit::Cover)
+                .border_radius(ROW_RADIUS)
                 .opacity(fade)
                 .into()
         } else {
@@ -1486,6 +1494,7 @@ impl Flint {
                     .width(cell_size)
                     .height(cell_size)
                     .content_fit(iced::ContentFit::Cover)
+                    .border_radius(ROW_RADIUS)
                     .opacity(fade)
                     .into(),
                 Icon::Symbol(handle) => container(
@@ -1503,19 +1512,33 @@ impl Flint {
             }
         };
 
-        mouse_area(
+        // The frame is its own layer: a container draws its border under its content, so the
+        // image would cover it.
+        let frame = container(Space::new())
+            .width(cell_size)
+            .height(cell_size)
+            .style(move |_| container::Style {
+                border: border::rounded(ROW_RADIUS)
+                    .color(if selected { p.accent } else { p.border })
+                    .width(match (selected, pictured) {
+                        (true, _) => 3.0,
+                        (false, true) => 0.0,
+                        (false, false) => 1.0,
+                    }),
+                ..Default::default()
+            });
+        mouse_area(stack![
             container(icon)
                 .width(cell_size)
                 .height(cell_size)
                 .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.panel)),
-                    border: border::rounded(8)
-                        .color(if selected { p.accent } else { p.border })
-                        .width(if selected { 3.0 } else { 1.0 }),
+                    border: border::rounded(ROW_RADIUS),
                     ..Default::default()
                 }),
-        )
+            frame,
+        ])
         .on_press(Message::Select(i))
         .into()
     }
@@ -1720,16 +1743,20 @@ where
     })
 }
 
-/// A rounded rectangle as strips, since a blur region is made of rectangles.
+/// A panel's rounded rectangle as strips, since a blur region is made of whole-pixel
+/// rectangles. They cannot be anti-aliased, so the shape stops one pixel inside the panel
+/// and its stepped edge stays under the panel's border.
 fn rounded_regions(x: f32, y: f32, width: f32, height: f32) -> Vec<BlurRegion> {
-    let (x, y) = (x.round() as i32, y.round() as i32);
-    let (width, height) = (width.round() as i32, height.round() as i32);
-    let radius = (PANEL_RADIUS as i32).min(width / 2).min(height / 2);
+    let (x, y) = (x.round() as i32 + 1, y.round() as i32 + 1);
+    let (width, height) = (width.round() as i32 - 2, height.round() as i32 - 2);
+    let radius = (PANEL_RADIUS as i32 - 1)
+        .min(width / 2)
+        .min(height / 2)
+        .max(0);
     let mut regions = Vec::with_capacity(2 * radius as usize + 1);
     for line in 0..radius {
         let rise = radius as f32 - line as f32 - 0.5;
-        let inset =
-            (radius as f32 - ((radius * radius) as f32 - rise * rise).sqrt()).round() as i32;
+        let inset = (radius as f32 - ((radius * radius) as f32 - rise * rise).sqrt()).ceil() as i32;
         for y in [y + line, y + height - 1 - line] {
             regions.push(BlurRegion {
                 x: x + inset,
