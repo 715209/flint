@@ -19,6 +19,17 @@ use super::manifest::Manifest;
 const RESTART_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// Which of an item's actions to run.
+#[derive(Debug, Clone, Copy)]
+pub enum Activation<'a> {
+    /// The item's `action`.
+    Action,
+    /// The item's `alt_action`.
+    AltAction,
+    /// One of the item's `actions`, by id.
+    Listed(&'a str),
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProcessAction {
     pub id: String,
@@ -267,17 +278,14 @@ impl Host {
             .changed_generation
     }
 
-    /// `action` is `None` for an item's `action`, `Some("alt")` for its `alt_action`, and
-    /// otherwise the id of one of its `actions`.
-    pub fn activate(&mut self, key: &str, action: Option<&str>) -> Option<String> {
+    pub fn activate(&mut self, key: &str, activation: Activation<'_>) -> Option<String> {
         let sender = self.running.as_ref()?.sender.clone();
         let state = self.state.0.lock().expect("extension state lock poisoned");
         let done_count = state.done_count;
-        let message = match action {
-            // `alt` keeps extensions written before `actions` working.
-            Some("alt") => json!({"type": "activate", "key": key, "action": "alt", "alt": true}),
-            Some(action) => json!({"type": "activate", "key": key, "action": action}),
-            None => json!({"type": "activate", "key": key}),
+        let message = match activation {
+            Activation::Action => json!({"type": "activate", "key": key}),
+            Activation::AltAction => json!({"type": "activate", "key": key, "alt": true}),
+            Activation::Listed(id) => json!({"type": "activate", "key": key, "action": id}),
         };
         if sender.send(message).is_err() {
             return None;

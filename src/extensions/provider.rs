@@ -11,7 +11,7 @@ use crate::providers::{
 use crate::search::Match;
 use crate::search::Matcher;
 
-use super::host::{Host, ProcessAction, ProcessItem, Snapshot};
+use super::host::{Activation, Host, ProcessAction, ProcessItem, Snapshot};
 use super::icon_cache::IconCache;
 use super::manifest::{Command, Manifest};
 
@@ -159,7 +159,7 @@ impl ExtensionProvider {
         if self
             .armed
             .as_ref()
-            .is_some_and(|(armed_key, _)| armed_key == key)
+            .is_some_and(|(armed, _)| armed.split(ARMED_ACTION_SEPARATOR).next() == Some(key))
         {
             CONFIRM_DETAIL.into()
         } else {
@@ -244,17 +244,28 @@ impl ExtensionProvider {
             self.armed = None;
             return Effect::Hide;
         };
+        let activation = if !item.actions.is_empty() {
+            Activation::Listed(action)
+        } else if action == ALT_ACTION {
+            Activation::AltAction
+        } else {
+            Activation::Action
+        };
         let actions = item_actions(item.action, item.alt_action, item.actions);
         if !actions.iter().any(|listed| listed.id == action) {
             return Effect::Stay;
         }
-        if self.confirmed(key, item.confirm) {
+        // Armed per action, so confirming one never runs another.
+        if self.confirmed(
+            &format!("{key}{ARMED_ACTION_SEPARATOR}{action}"),
+            item.confirm,
+        ) {
             return Effect::Stay;
         }
         match self
             .host
             .as_mut()
-            .and_then(|host| host.activate(item_key, (action != DEFAULT_ACTION).then_some(action)))
+            .and_then(|host| host.activate(item_key, activation))
         {
             Some(effect) => {
                 let effect = self.map_effect(&effect);
@@ -369,6 +380,7 @@ impl Provider for ExtensionProvider {
     }
 }
 
+const ARMED_ACTION_SEPARATOR: char = '\n';
 const DEFAULT_ACTION: &str = "default";
 const ALT_ACTION: &str = "alt";
 
