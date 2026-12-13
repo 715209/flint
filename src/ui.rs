@@ -52,7 +52,11 @@ const CARD_PADDING: f32 = 12.0;
 const HINTS_HEIGHT: f32 = 28.0;
 /// Space between the tiles and the list below them.
 const LIST_GAP: f32 = 12.0;
-const PANEL_RADIUS: f32 = 14.0;
+const PANEL_RADIUS: f32 = 22.0;
+// Concentric with the panel: its radius less the padding between the two edges.
+const TILE_RADIUS: f32 = PANEL_RADIUS - CARD_PADDING;
+/// Corner radius of a list row, and of a grid cell and the image in it.
+const ROW_RADIUS: f32 = PANEL_RADIUS - LIST_PADDING;
 /// Height of the "No results" line that stands in for an empty list.
 const EMPTY_HEIGHT: f32 = 42.0;
 /// Transparent space around the panel that the shadow is drawn into.
@@ -1556,7 +1560,7 @@ impl Flint {
             .padding(CARD_PADDING)
             .style(move |_| container::Style {
                 background: focused.then_some(Background::Color(p.selected)),
-                border: border::rounded(10)
+                border: border::rounded(TILE_RADIUS)
                     .color(if focused { p.accent } else { p.border })
                     .width(1),
                 ..Default::default()
@@ -1613,7 +1617,7 @@ impl Flint {
                             .align_y(Alignment::Center)
                             .style(move |_| container::Style {
                                 background: selected.then_some(Background::Color(p.selected)),
-                                border: border::rounded(7),
+                                border: border::rounded(ROW_RADIUS),
                                 ..Default::default()
                             }),
                     )
@@ -1689,7 +1693,7 @@ impl Flint {
                     .height(ROW_HEIGHT)
                     .style(move |_| container::Style {
                         background: Some(Background::Color(p.selected)),
-                        border: border::rounded(7),
+                        border: border::rounded(ROW_RADIUS),
                         ..Default::default()
                     }),
             )
@@ -1762,6 +1766,7 @@ impl Flint {
                 .width(cell_size)
                 .height(cell_size)
                 .content_fit(iced::ContentFit::Cover)
+                .border_radius(ROW_RADIUS)
                 .opacity(fade)
                 .into()
         } else {
@@ -1770,6 +1775,7 @@ impl Flint {
                     .width(cell_size)
                     .height(cell_size)
                     .content_fit(iced::ContentFit::Cover)
+                    .border_radius(ROW_RADIUS)
                     .opacity(fade)
                     .into(),
                 Icon::Symbol(handle) => container(
@@ -1787,19 +1793,29 @@ impl Flint {
             }
         };
 
-        mouse_area(
+        // The frame is its own layer: a container draws its border under its content, so the
+        // image would cover it.
+        let frame = container(Space::new())
+            .width(cell_size)
+            .height(cell_size)
+            .style(move |_| container::Style {
+                border: border::rounded(ROW_RADIUS)
+                    .color(if selected { p.accent } else { p.border })
+                    .width(if selected { 3.0 } else { 1.0 }),
+                ..Default::default()
+            });
+        mouse_area(stack![
             container(icon)
                 .width(cell_size)
                 .height(cell_size)
                 .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(p.panel)),
-                    border: border::rounded(8)
-                        .color(if selected { p.accent } else { p.border })
-                        .width(if selected { 3.0 } else { 1.0 }),
+                    border: border::rounded(ROW_RADIUS),
                     ..Default::default()
                 }),
-        )
+            frame,
+        ])
         .on_press(Message::Select(i))
         .into()
     }
