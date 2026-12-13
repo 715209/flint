@@ -1736,16 +1736,20 @@ where
     })
 }
 
-/// A rounded rectangle as strips, since a blur region is made of rectangles.
+/// A panel's rounded rectangle as strips, since a blur region is made of whole-pixel
+/// rectangles. They cannot be anti-aliased, so the shape stops one pixel inside the panel
+/// and its stepped edge stays under the panel's border.
 fn rounded_regions(x: f32, y: f32, width: f32, height: f32) -> Vec<BlurRegion> {
-    let (x, y) = (x.round() as i32, y.round() as i32);
-    let (width, height) = (width.round() as i32, height.round() as i32);
-    let radius = (PANEL_RADIUS as i32).min(width / 2).min(height / 2);
+    let (x, y) = (x.round() as i32 + 1, y.round() as i32 + 1);
+    let (width, height) = (width.round() as i32 - 2, height.round() as i32 - 2);
+    let radius = (PANEL_RADIUS as i32 - 1)
+        .min(width / 2)
+        .min(height / 2)
+        .max(0);
     let mut regions = Vec::with_capacity(2 * radius as usize + 1);
     for line in 0..radius {
         let rise = radius as f32 - line as f32 - 0.5;
-        let inset =
-            (radius as f32 - ((radius * radius) as f32 - rise * rise).sqrt()).round() as i32;
+        let inset = (radius as f32 - ((radius * radius) as f32 - rise * rise).sqrt()).ceil() as i32;
         for y in [y + line, y + height - 1 - line] {
             regions.push(BlurRegion {
                 x: x + inset,
