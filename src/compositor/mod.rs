@@ -1,0 +1,32 @@
+//! Compositor integration. Everything compositor-specific lives behind [`Compositor`], so the
+//! UI and search never name niri (or, later, Hyprland) directly.
+
+mod niri;
+
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Compositor-specific id, only meaningful to the backend that produced it.
+    pub id: u64,
+    pub title: String,
+    pub app_id: String,
+    /// Display label of the window's workspace: its name, or `Workspace <index>`.
+    pub workspace: String,
+    pub is_focused: bool,
+}
+
+pub trait Compositor: Send + Sync {
+    /// Current windows, most recently focused first. Must not block on I/O: backends keep
+    /// the list current from a background thread.
+    fn windows(&self) -> Vec<WindowInfo>;
+
+    /// Focuses a window, switching workspace if needed.
+    fn focus(&self, id: u64) -> std::io::Result<()>;
+}
+
+/// Picks the backend for the running compositor, or `None` when it is unsupported
+/// (the launcher then only lists apps).
+pub fn detect() -> Option<Arc<dyn Compositor>> {
+    niri::Niri::connect().map(|c| Arc::new(c) as Arc<dyn Compositor>)
+}

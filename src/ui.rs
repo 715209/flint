@@ -1,0 +1,618 @@
+//! The resident daemon: owns the app index and shows the launcher surface on demand.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iced::widget::text::{LineHeight, Wrapping};
+use iced::widget::{
+    Space, column, container, image, mouse_area, operation, rich_text, row, span, stack, svg, text,
+    text_input,
+};
+use iced::{
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription,
+    Task, Vector, border, font, keyboard, window,
+};
+use iced_layershell::reexport::{
+    Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
+};
+use iced_layershell::settings::{LayerShellSettings, StartMode};
+use iced_layershell::to_layer_message;
+
+use crate::apps::{self, AppIndex};
+use crate::compositor::{self, Compositor, WindowInfo};
+use crate::config::Config;
+use crate::history::History;
+use crate::ipc;
+use crate::results::{self, Row, Target};
+use crate::theme::Palette;
+
+const INPUT_ID: &str = "query";
+const INPUT_HEIGHT: f32 = 54.0;
+const ROW_HEIGHT: f32 = 40.0;
+const LIST_PADDING: f32 = 6.0;
+const FOOTER_HEIGHT: f32 = 32.0;
+/// Transparent space around the panel that the shadow is drawn into.
+const SHADOW_MARGIN: f32 = 32.0;
+/// Distance from the top of the screen to the panel.
+const TOP_OFFSET: i32 = 180;
+const FADE_IN: Duration = Duration::from_millis(90);
+/// The fade starts this far in, so the very first frame is already visible.
+const FADE_HEAD_START: Duration = Duration::from_millis(25);
+/// Distance the panel rises while fading in.
+const FADE_RISE: f32 = 6.0;
+const SELECTION_SLIDE: Duration = Duration::from_millis(70);
+
+const INTER: Font = Font::with_name("Inter");
+const INTER_SEMIBOLD: Font = Font {
+    weight: font::Weight::Semibold,
+    ..INTER
+};
+
+pub fn run() -> Result<(), iced_layershell::Error> {
+    iced_layershell::daemon(
+        Flint::boot,
+        || "flint".to_string(),
+        Flint::update,
+        Flint::view,
+    )
+    .layer_settings(LayerShellSettings {
+        start_mode: StartMode::Background,
+        ..Default::default()
+    })
+    .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
+    .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
+    .default_font(INTER)
+    .antialiasing(true)
+    .style(|state, _theme| iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: state.palette.text,
+    })
+    .subscription(Flint::subscription)
+    .run()
+}
+
+#[to_layer_message(multi)]
+#[derive(Debug, Clone)]
+enum Message {
+    Ipc(ipc::Command),
+    Indexed(Arc<AppIndex>),
+    Query(String),
+    Move(isize),
+    Select(usize),
+    Activate,
+    Hide,
+    WindowOpened,
+    WindowClosed(window::Id),
+    Frame(Instant),
+}
+
+struct Flint {
+    config: Config,
+    palette: Palette,
+    index: Arc<AppIndex>,
+    history: History,
+    compositor: Option<Arc<dyn Compositor>>,
+    search_icon: svg::Handle,
+
+    /// The launcher surface, when shown.
+    window: Option<window::Id>,
+    /// Windows as of the moment the launcher was shown.
+    windows: Vec<WindowInfo>,
+    query: String,
+    rows: Vec<Row>,
+    selected: usize,
+    /// Index of the first visible row.
+    scroll: usize,
+
+    now: Instant,
+    shown_at: Instant,
+    /// Where the selection highlight slides from: its y offset and start time.
+    slide: Option<(f32, Instant)>,
+}
+
+impl Flint {
+    fn boot() -> (Self, Task<Message>) {
+        let config = Config::load();
+        let state = Self {
+            palette: Palette::new(&config),
+            index: Arc::default(),
+            history: History::load(),
+            compositor: compositor::detect(),
+            search_icon: svg::Handle::from_memory(
+                include_bytes!("../assets/icons/search.svg").as_slice(),
+            ),
+            window: None,
+            windows: Vec::new(),
+            query: String::new(),
+            rows: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            now: Instant::now(),
+            shown_at: Instant::now(),
+            slide: None,
+            config,
+        };
+        let task = state.reindex();
+        (state, task)
+    }
+
+    /// Rescans desktop entries off the UI thread.
+    fn reindex(&self) -> Task<Message> {
+        let config = self.config.clone();
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Arc::new(AppIndex::scan(&config)));
+        });
+        Task::perform(rx, |index| Message::Indexed(index.unwrap_or_default()))
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = vec![
+            Subscription::run(ipc_commands).map(Message::Ipc),
+            window::open_events().map(|_| Message::WindowOpened),
+            window::close_events().map(Message::WindowClosed),
+        ];
+        if self.window.is_some() {
+            // Not `keyboard::listen`: it skips events a widget captured, and the focused
+            // input captures Escape.
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(event) => on_key(event),
+                _ => None,
+            }));
+            if self.animating() {
+                subscriptions.push(window::frames().map(Message::Frame));
+            }
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Ipc(command) => match (command, self.window) {
+                (ipc::Command::Quit, _) => iced::exit(),
+                (ipc::Command::Show | ipc::Command::Toggle, None) => self.show(),
+                (ipc::Command::Hide | ipc::Command::Toggle, Some(_)) => self.hide(),
+                _ => Task::none(),
+            },
+            Message::Indexed(index) => {
+                self.index = index;
+                if self.window.is_some() {
+                    self.refresh();
+                }
+                Task::none()
+            }
+            Message::Query(query) => {
+                self.query = query;
+                self.selected = 0;
+                self.scroll = 0;
+                self.slide = None;
+                self.refresh();
+                Task::none()
+            }
+            Message::Move(delta) => {
+                if !self.rows.is_empty() {
+                    let len = self.rows.len() as isize;
+                    let from = self.highlight_y();
+                    self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+                    self.keep_selection_visible();
+                    self.now = Instant::now();
+                    self.slide = self.config.animations.then_some((from, self.now));
+                }
+                Task::none()
+            }
+            Message::Select(i) => {
+                self.selected = i;
+                self.activate()
+            }
+            Message::Activate => self.activate(),
+            Message::Hide => self.hide(),
+            Message::WindowOpened => operation::focus(INPUT_ID),
+            Message::WindowClosed(id) => {
+                if self.window == Some(id) {
+                    self.window = None;
+                }
+                Task::none()
+            }
+            Message::Frame(now) => {
+                self.now = now;
+                Task::none()
+            }
+            // Layer-shell actions are consumed by the runtime before reaching here.
+            _ => Task::none(),
+        }
+    }
+
+    fn show(&mut self) -> Task<Message> {
+        self.config = Config::load();
+        self.palette = Palette::new(&self.config);
+        self.windows = self
+            .compositor
+            .as_ref()
+            .map(|c| c.windows())
+            .unwrap_or_default();
+        self.query.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.slide = None;
+        self.now = Instant::now();
+        self.shown_at = self.now - FADE_HEAD_START;
+        self.refresh();
+
+        let (id, open) = Message::layershell_open(NewLayerShellSettings {
+            size: Some(self.surface_size()),
+            layer: Layer::Overlay,
+            anchor: Anchor::Top,
+            exclusive_zone: Some(-1),
+            margin: Some((TOP_OFFSET - SHADOW_MARGIN as i32, 0, 0, 0)),
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            output_option: OutputOption::Active,
+            events_transparent: false,
+            namespace: Some("flint".into()),
+        });
+        self.window = Some(id);
+        open
+    }
+
+    fn hide(&mut self) -> Task<Message> {
+        let Some(id) = self.window.take() else {
+            return Task::none();
+        };
+        // Pick up newly installed apps while nobody is waiting.
+        Task::batch([Task::done(Message::RemoveWindow(id)), self.reindex()])
+    }
+
+    fn activate(&mut self) -> Task<Message> {
+        let Some(row) = self.rows.get(self.selected) else {
+            return Task::none();
+        };
+        match row.target {
+            Target::App(i) => {
+                let app = &self.index.apps[i];
+                match apps::launch(app, &self.config) {
+                    Ok(()) => self.history.record(&app.id),
+                    Err(e) => eprintln!("flint: failed to launch {}: {e}", app.id),
+                }
+            }
+            Target::Window(id) => {
+                if let Some(compositor) = &self.compositor
+                    && let Err(e) = compositor.focus(id)
+                {
+                    eprintln!("flint: failed to focus window {id}: {e}");
+                }
+            }
+        }
+        self.hide()
+    }
+
+    fn refresh(&mut self) {
+        self.rows = results::rank(&self.query, &self.index, &self.windows, &self.history);
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.keep_selection_visible();
+    }
+
+    fn keep_selection_visible(&mut self) {
+        let visible = self.config.max_results.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+    }
+
+    fn animating(&self) -> bool {
+        self.config.animations
+            && (self.now < self.shown_at + FADE_IN
+                || self
+                    .slide
+                    .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE))
+    }
+
+    /// Progress of the fade-in, 0 to 1.
+    fn fade(&self) -> f32 {
+        if !self.config.animations {
+            return 1.0;
+        }
+        ease_out(self.now.duration_since(self.shown_at).as_secs_f32() / FADE_IN.as_secs_f32())
+    }
+
+    /// Current y offset of the selection highlight within the list.
+    fn highlight_y(&self) -> f32 {
+        let target = self.selected.saturating_sub(self.scroll) as f32 * ROW_HEIGHT;
+        match self.slide {
+            Some((from, start)) => {
+                let t = ease_out(
+                    self.now.duration_since(start).as_secs_f32() / SELECTION_SLIDE.as_secs_f32(),
+                );
+                from + (target - from) * t
+            }
+            None => target,
+        }
+    }
+
+    /// The surface keeps one size for its whole life so typing never waits on a
+    /// compositor resize; the panel inside it shrinks to its content.
+    fn surface_size(&self) -> (u32, u32) {
+        let rows = self.config.max_results.max(1) as f32;
+        let panel = INPUT_HEIGHT + 2.0 * LIST_PADDING + rows * ROW_HEIGHT + FOOTER_HEIGHT + 4.0;
+        (
+            (self.config.width + 2.0 * SHADOW_MARGIN) as u32,
+            (panel + 2.0 * SHADOW_MARGIN) as u32,
+        )
+    }
+
+    fn view(&self, _window: window::Id) -> Element<'_, Message> {
+        let fade = self.fade();
+        let p = self.palette.faded(fade);
+
+        let input = row![
+            svg(self.search_icon.clone())
+                .width(20)
+                .height(20)
+                .opacity(fade)
+                .style(move |_, _| svg::Style {
+                    // Blended by hand: the svg color filter ignores alpha.
+                    color: Some(mix(p.panel, p.text, 0.5))
+                }),
+            text_input("Search", &self.query)
+                .id(INPUT_ID)
+                .on_input(Message::Query)
+                .on_submit(Message::Activate)
+                .size(20)
+                .padding(0)
+                .style(move |_, _| text_input::Style {
+                    background: Background::Color(Color::TRANSPARENT),
+                    border: Border::default(),
+                    icon: p.text,
+                    placeholder: p.dim(0.35),
+                    value: p.text,
+                    selection: Color {
+                        a: 0.35,
+                        ..p.accent
+                    },
+                }),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .height(INPUT_HEIGHT)
+        .padding(Padding::from([0, 16]));
+
+        let visible = self.config.max_results.max(1);
+        let list: Element<'_, Message> = if self.rows.is_empty() {
+            let label = if self.query.trim().is_empty() {
+                "No applications found"
+            } else {
+                "No results"
+            };
+            container(text(label).size(14).color(p.dim(0.45)))
+                .padding(Padding::from([12, 12]))
+                .into()
+        } else {
+            let highlight = container(
+                container(Space::new())
+                    .width(Length::Fill)
+                    .height(ROW_HEIGHT)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(p.selected)),
+                        border: border::rounded(7),
+                        ..Default::default()
+                    }),
+            )
+            .padding(Padding::ZERO.top(self.highlight_y()))
+            // The first layer of a stack decides its size.
+            .height(self.rows.len().min(visible) as f32 * ROW_HEIGHT);
+            stack![
+                highlight,
+                column(
+                    self.rows
+                        .iter()
+                        .enumerate()
+                        .skip(self.scroll)
+                        .take(visible)
+                        .map(|(i, row)| self.row(i, row, p, fade)),
+                )
+            ]
+            .into()
+        };
+
+        let action = match self.rows.get(self.selected).map(|r| &r.target) {
+            Some(Target::Window(_)) => "Focus",
+            _ => "Open",
+        };
+        let footer = container(
+            row![
+                Space::new().width(Length::Fill),
+                self.hint("↵", action, p),
+                self.hint("Esc", "Close", p)
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        )
+        .height(FOOTER_HEIGHT)
+        .padding(Padding::from([0, 14]))
+        .align_y(Alignment::Center);
+
+        let panel = container(column![
+            input,
+            divider(p.divider),
+            container(list).padding(LIST_PADDING).width(Length::Fill),
+            divider(p.divider),
+            footer,
+        ])
+        .width(self.config.width)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.panel)),
+            border: border::rounded(12).color(p.border).width(1),
+            shadow: Shadow {
+                color: p.shadow,
+                offset: Vector::new(0.0, 8.0),
+                blur_radius: 24.0,
+            },
+            text_color: Some(p.text),
+            ..Default::default()
+        });
+
+        container(panel)
+            .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn row<'a>(&'a self, i: usize, row: &'a Row, p: Palette, fade: f32) -> Element<'a, Message> {
+        let selected = i == self.selected;
+
+        let icon: Element<'_, Message> = match &row.icon {
+            Some(handle) => image(handle.clone())
+                .width(26)
+                .height(26)
+                .opacity(fade)
+                .into(),
+            None => Space::new().width(26).height(26).into(),
+        };
+
+        let title = rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
+            .on_link_click(|never: std::convert::Infallible| match never {})
+            .size(14)
+            .line_height(LineHeight::Absolute(20.0.into()))
+            .wrapping(Wrapping::None);
+        let detail = text(&row.detail)
+            .size(13)
+            .line_height(LineHeight::Absolute(20.0.into()))
+            .color(p.dim(0.45))
+            .wrapping(Wrapping::None);
+        let kind = text(row.kind())
+            .size(12)
+            .color(p.dim(if selected { 0.8 } else { 0.4 }));
+
+        let content = row![
+            icon,
+            // Long titles are clipped rather than squeezing the detail out entirely.
+            container(title)
+                .max_width(self.config.width * 0.6)
+                .clip(true),
+            container(detail).width(Length::Fill).clip(true),
+            kind,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        mouse_area(
+            container(content)
+                .height(ROW_HEIGHT)
+                .width(Length::Fill)
+                .padding(Padding::from([0, 10]))
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::Select(i))
+        .into()
+    }
+
+    fn hint<'a>(&self, key: &'a str, label: &'a str, p: Palette) -> Element<'a, Message> {
+        row![
+            container(text(key).size(12).color(p.dim(0.45)))
+                .padding(Padding::from([0, 5]))
+                .style(move |_| container::Style {
+                    border: border::rounded(4).color(p.dim(0.35)).width(1),
+                    ..Default::default()
+                }),
+            text(label).size(12).color(p.dim(0.55)),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .into()
+    }
+}
+
+fn divider<'a>(color: Color) -> Element<'a, Message> {
+    container(Space::new().width(Length::Fill).height(1))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+    )
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Splits `title` into spans, drawing the chars at `highlight` in the accent color.
+fn title_spans(
+    title: &str,
+    highlight: &[u32],
+    accent: Color,
+) -> Vec<text::Span<'static, std::convert::Infallible>> {
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut run_highlighted = false;
+    let mut next = highlight.iter().copied().peekable();
+    for (i, c) in title.chars().enumerate() {
+        let highlighted = next.next_if_eq(&(i as u32)).is_some();
+        if highlighted != run_highlighted && !run.is_empty() {
+            spans.push(make_span(std::mem::take(&mut run), run_highlighted, accent));
+        }
+        run_highlighted = highlighted;
+        run.push(c);
+    }
+    if !run.is_empty() {
+        spans.push(make_span(run, run_highlighted, accent));
+    }
+    spans
+}
+
+fn make_span(
+    s: String,
+    highlighted: bool,
+    accent: Color,
+) -> text::Span<'static, std::convert::Infallible> {
+    if highlighted {
+        span(s).color(accent).font(INTER_SEMIBOLD)
+    } else {
+        span(s)
+    }
+}
+
+fn on_key(event: keyboard::Event) -> Option<Message> {
+    use keyboard::key::Named;
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
+    match key.as_ref() {
+        keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
+        keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(1)),
+        keyboard::Key::Named(Named::ArrowUp) => Some(Message::Move(-1)),
+        keyboard::Key::Named(Named::Tab) if modifiers.shift() => Some(Message::Move(-1)),
+        keyboard::Key::Named(Named::Tab) => Some(Message::Move(1)),
+        keyboard::Key::Character("n" | "j") if modifiers.control() => Some(Message::Move(1)),
+        keyboard::Key::Character("p" | "k") if modifiers.control() => Some(Message::Move(-1)),
+        _ => None,
+    }
+}
+
+/// Commands arriving on the control socket.
+fn ipc_commands() -> impl iced::futures::Stream<Item = ipc::Command> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    match ipc::bind() {
+        Ok(listener) => {
+            std::thread::spawn(move || {
+                ipc::serve(listener, |command| {
+                    let _ = tx.unbounded_send(command);
+                })
+            });
+        }
+        Err(e) => {
+            eprintln!("flint: cannot bind {}: {e}", ipc::socket_path().display());
+            std::process::exit(1);
+        }
+    }
+    rx
+}
