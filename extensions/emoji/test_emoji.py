@@ -50,6 +50,13 @@ class EmojiTest(unittest.TestCase):
                 self.assertEqual([row["key"] for row in rows], expected)
         self.assertEqual(len(self.extension.on_query(":", False)), 8)
 
+    def test_pasted_symbol_ignores_variation_selectors_and_joiners(self):
+        for query, mode in (("❤️", True), (":❤\ufe0e", False), (":❤\ufe0f\u200d", False)):
+            with self.subTest(query=query, mode=mode):
+                rows = self.extension.on_query(query, mode)
+                self.assertEqual([row["key"] for row in rows], ["❤"])
+        self.assertEqual(self.extension.on_query(":\ufe0f", False), [])
+
     def test_mode_cap(self):
         rows = self.extension.on_query("", True)
         self.assertEqual(len(rows), 50)

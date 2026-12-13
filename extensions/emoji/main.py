@@ -28,6 +28,7 @@ ALIASES = {
     "±": ("plus minus",),
 }
 WORD = re.compile(r"[^\W_]+")
+PRESENTATION_MARK = re.compile(r"[\u200c\u200d\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 
 
 def build_catalog():
@@ -62,8 +63,9 @@ class Emoji(Extension):
                 if all(any(word.startswith(term) for word in entry[3]) for term in terms)
             ]
             matches.sort(key=lambda entry: (terms not in entry[2], not entry[3].issuperset(terms)))
-        elif symbol := query.strip():
-            matches = [entry for entry in self.catalog if symbol in entry[0]]
+        elif literal := query.strip():
+            symbol = PRESENTATION_MARK.sub("", literal)
+            matches = [entry for entry in self.catalog if symbol in entry[0]] if symbol else []
         else:
             matches = self.catalog
 
