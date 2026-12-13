@@ -348,10 +348,9 @@ impl Flint {
         }
         let compositor = self.compositor.clone();
         if kind == Kind::Window {
-            // Most recently focused first; the launcher itself is not a window.
             let window = match (&compositor, was_open) {
-                (Some(_), true) => self.windows.first().map(|w| w.id),
-                (Some(c), false) => c.windows().first().map(|w| w.id),
+                (Some(_), true) => focused(&self.windows),
+                (Some(c), false) => focused(&c.windows()),
                 (None, _) => None,
             };
             match (compositor, window) {
@@ -761,6 +760,10 @@ fn on_key(event: keyboard::Event) -> Option<Message> {
         keyboard::Key::Character("p" | "k") if modifiers.control() => Some(Message::Move(-1)),
         _ => None,
     }
+}
+
+fn focused(windows: &[WindowInfo]) -> Option<u64> {
+    windows.iter().find(|w| w.is_focused).map(|w| w.id)
 }
 
 /// Encodes the image off the UI thread, then copies and/or saves it.
