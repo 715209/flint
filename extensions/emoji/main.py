@@ -39,8 +39,10 @@ def build_catalog():
     for character in chain(characters, COMMON_SYMBOLS):
         name = unicodedata.name(character, "").lower()
         if name:
-            phrases = (name, *ALIASES.get(character, ()))
-            words = frozenset(WORD.findall(" ".join(phrases)))
+            phrases = tuple(
+                tuple(WORD.findall(phrase)) for phrase in (name, *ALIASES.get(character, ()))
+            )
+            words = frozenset(chain.from_iterable(phrases))
             yield character, name, phrases, words
 
 
@@ -53,14 +55,13 @@ class Emoji(Extension):
             if not query.startswith(":"):
                 return []
             query = query[1:]
-        terms = query.casefold().split()
+        terms = tuple(WORD.findall(query.casefold()))
         if terms:
             matches = [
                 entry for entry in self.catalog
                 if all(any(word.startswith(term) for word in entry[3]) for term in terms)
             ]
-            phrase = " ".join(terms)
-            matches.sort(key=lambda entry: (phrase not in entry[2], not entry[3].issuperset(terms)))
+            matches.sort(key=lambda entry: (terms not in entry[2], not entry[3].issuperset(terms)))
         else:
             matches = self.catalog
 

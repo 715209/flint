@@ -25,6 +25,12 @@ class EmojiTest(unittest.TestCase):
                 rows = self.extension.on_query(query, True)
                 self.assertIn(character, [row["key"] for row in rows])
 
+    def test_hyphenated_name_matches_in_mode_and_main_search(self):
+        for query, mode in (("t-shirt", True), (":t-shirt", False)):
+            with self.subTest(query=query):
+                rows = self.extension.on_query(query, mode)
+                self.assertEqual(rows[0]["title"], "👕 t-shirt")
+
     def test_common_symbols(self):
         for query, character in (
             ("check mark", "✓"), ("ballot x", "✗"), ("rightwards arrow", "→"),
