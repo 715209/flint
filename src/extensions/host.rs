@@ -1,0 +1,468 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::clipboard;
+use crate::providers::Notify;
+
+use super::icon_cache::IconCache;
+use super::manifest::Manifest;
+
+const RESTART_INTERVAL: Duration = Duration::from_secs(5);
+const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProcessItem {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub kind: Option<String>,
+    pub action: Option<String>,
+    pub icon: Option<String>,
+    pub score: Option<f32>,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub id: u64,
+    pub items: Vec<ProcessItem>,
+}
+
+#[derive(Default)]
+struct State {
+    latest_id: u64,
+    changed_generation: u64,
+    snapshot: Option<Snapshot>,
+    done_count: u64,
+    done_effect: String,
+}
+
+type SharedState = Arc<(Mutex<State>, Condvar)>;
+
+pub struct Host {
+    name: &'static str,
+    command: Vec<String>,
+    directory: PathBuf,
+    settings: Value,
+    notify: Notify,
+    icons: IconCache,
+    state: SharedState,
+    next_id: u64,
+    last_spawn: Option<Instant>,
+    running: Option<RunningProcess>,
+}
+
+struct RunningProcess {
+    pid: u32,
+    alive: Arc<AtomicBool>,
+    sender: mpsc::Sender<Value>,
+}
+
+impl Drop for RunningProcess {
+    fn drop(&mut self) {
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let process_group = -(self.pid as i32);
+        unsafe {
+            libc::kill(process_group, libc::SIGTERM);
+        }
+        let alive = self.alive.clone();
+        let pid = self.pid as i32;
+        let _ = std::thread::Builder::new()
+            .name("flint-extension-stop".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+            });
+    }
+}
+
+#[derive(Deserialize)]
+struct Results {
+    id: u64,
+    items: Vec<ProcessItem>,
+}
+
+#[derive(Deserialize)]
+struct Done {
+    #[serde(default)]
+    effect: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CopyText {
+    text: String,
+    #[serde(default)]
+    sensitive: bool,
+}
+
+impl Host {
+    pub fn new(manifest: &Manifest, notify: Notify, icons: IconCache) -> Option<Self> {
+        let command = manifest.exec.clone()?;
+        let mut host = Self {
+            name: manifest.name,
+            command,
+            directory: manifest.path.clone(),
+            settings: manifest.settings.clone(),
+            notify,
+            icons,
+            state: Arc::new((Mutex::new(State::default()), Condvar::new())),
+            next_id: 0,
+            last_spawn: None,
+            running: None,
+        };
+        host.ensure_running();
+        Some(host)
+    }
+
+    pub fn query(&mut self, query: &str, mode: bool) {
+        self.ensure_running();
+        self.next_id += 1;
+        let id = self.next_id;
+        self.state
+            .0
+            .lock()
+            .expect("extension state lock poisoned")
+            .latest_id = id;
+        self.send(json!({
+            "type": "query",
+            "id": id,
+            "query": query,
+            "mode": mode,
+        }));
+    }
+
+    pub fn shown(&mut self) {
+        self.ensure_running();
+        self.send(json!({"type": "shown"}));
+    }
+
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.state
+            .0
+            .lock()
+            .expect("extension state lock poisoned")
+            .snapshot
+            .clone()
+    }
+
+    pub fn latest_id(&self) -> u64 {
+        self.state
+            .0
+            .lock()
+            .expect("extension state lock poisoned")
+            .latest_id
+    }
+
+    pub fn changed_generation(&self) -> u64 {
+        self.state
+            .0
+            .lock()
+            .expect("extension state lock poisoned")
+            .changed_generation
+    }
+
+    pub fn activate(&mut self, key: &str) -> Option<String> {
+        let sender = self.running.as_ref()?.sender.clone();
+        let state = self.state.0.lock().expect("extension state lock poisoned");
+        let done_count = state.done_count;
+        if sender
+            .send(json!({"type": "activate", "key": key}))
+            .is_err()
+        {
+            return None;
+        }
+        let (state, _) = self
+            .state
+            .1
+            .wait_timeout_while(state, ACTIVATE_TIMEOUT, |state| {
+                state.done_count == done_count
+            })
+            .expect("extension state lock poisoned while waiting for activation");
+        (state.done_count != done_count).then(|| state.done_effect.clone())
+    }
+
+    fn send(&self, message: Value) {
+        if let Some(process) = &self.running
+            && let Err(error) = process.sender.send(message)
+        {
+            eprintln!("flint: cannot send to extension {}: {error}", self.name);
+        }
+    }
+
+    fn ensure_running(&mut self) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|process| process.alive.load(Ordering::Acquire))
+        {
+            return;
+        }
+        self.running.take();
+        if self
+            .last_spawn
+            .is_some_and(|last| last.elapsed() < RESTART_INTERVAL)
+        {
+            return;
+        }
+        self.last_spawn = Some(Instant::now());
+        match spawn(
+            &self.command,
+            &self.directory,
+            self.name,
+            &self.settings,
+            self.state.clone(),
+            self.notify.clone(),
+            self.icons.clone(),
+        ) {
+            Ok(process) => self.running = Some(process),
+            Err(error) => eprintln!("flint: cannot start extension {}: {error}", self.name),
+        }
+    }
+}
+
+fn spawn(
+    argv: &[String],
+    directory: &Path,
+    name: &'static str,
+    settings: &Value,
+    state: SharedState,
+    notify: Notify,
+    icons: IconCache,
+) -> std::io::Result<RunningProcess> {
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .current_dir(directory)
+        .env("FLINT_EXTENSION", name)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    if let Some(path) = python_path() {
+        command.env("PYTHONPATH", path);
+    }
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let stdin = child.stdin.take().expect("extension stdin was not piped");
+    let stdout = child.stdout.take().expect("extension stdout was not piped");
+    let alive = Arc::new(AtomicBool::new(true));
+    let (sender, receiver) = mpsc::channel::<Value>();
+    sender
+        .send(json!({
+            "type": "init",
+            "protocol": 1,
+            "settings": settings,
+        }))
+        .expect("extension writer thread has not started");
+    let writer_name = name;
+    std::thread::Builder::new()
+        .name(format!("flint-ext-write-{name}"))
+        .spawn(move || writer_loop(stdin, receiver, writer_name))?;
+
+    let reader_alive = alive.clone();
+    std::thread::Builder::new()
+        .name(format!("flint-ext-read-{name}"))
+        .spawn(move || reader_loop(stdout, child, name, state, notify, icons, reader_alive))?;
+    Ok(RunningProcess { pid, alive, sender })
+}
+
+fn writer_loop(mut stdin: impl Write, receiver: mpsc::Receiver<Value>, name: &'static str) {
+    for message in receiver {
+        if let Err(error) = serde_json::to_writer(&mut stdin, &message) {
+            eprintln!("flint: cannot write to extension {name}: {error}");
+            break;
+        }
+        if let Err(error) = stdin.write_all(b"\n").and_then(|()| stdin.flush()) {
+            eprintln!("flint: cannot write to extension {name}: {error}");
+            break;
+        }
+    }
+}
+
+fn reader_loop(
+    stdout: impl std::io::Read,
+    mut child: Child,
+    name: &'static str,
+    state: SharedState,
+    notify: Notify,
+    icons: IconCache,
+    alive: Arc<AtomicBool>,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => handle_line(&line, name, &state, &notify, &icons),
+            Err(error) => {
+                eprintln!("flint: cannot read from extension {name}: {error}");
+                break;
+            }
+        }
+    }
+    if let Err(error) = child.wait() {
+        eprintln!("flint: cannot wait for extension {name}: {error}");
+    }
+    alive.store(false, Ordering::Release);
+}
+
+fn handle_line(
+    line: &str,
+    name: &'static str,
+    state: &SharedState,
+    notify: &Notify,
+    icons: &IconCache,
+) {
+    let message: Value = match serde_json::from_str(line) {
+        Ok(message) => message,
+        Err(error) => {
+            eprintln!("flint: malformed message from extension {name}: {error}");
+            return;
+        }
+    };
+    let kind = match message.get("type").and_then(Value::as_str) {
+        Some(kind) => kind.to_owned(),
+        None => {
+            eprintln!("flint: message from extension {name} has no string type");
+            return;
+        }
+    };
+    match kind.as_str() {
+        "results" => {
+            let results: Results = match serde_json::from_value(message) {
+                Ok(results) => results,
+                Err(error) => {
+                    eprintln!("flint: malformed results from extension {name}: {error}");
+                    return;
+                }
+            };
+            if state
+                .0
+                .lock()
+                .expect("extension state lock poisoned")
+                .latest_id
+                != results.id
+            {
+                return;
+            }
+            for item in &results.items {
+                icons.resolve(item.icon.as_deref());
+            }
+            if accept_results(state, results.id, results.items) {
+                notify.changed();
+            }
+        }
+        "done" => {
+            let done: Done = match serde_json::from_value(message) {
+                Ok(done) => done,
+                Err(error) => {
+                    eprintln!(
+                        "flint: malformed activation response from extension {name}: {error}"
+                    );
+                    return;
+                }
+            };
+            let mut current = state.0.lock().expect("extension state lock poisoned");
+            current.done_effect = done.effect.unwrap_or_else(|| "hide".into());
+            current.done_count += 1;
+            state.1.notify_all();
+        }
+        "changed" => {
+            state
+                .0
+                .lock()
+                .expect("extension state lock poisoned")
+                .changed_generation += 1;
+            notify.changed();
+        }
+        "copy" => {
+            let copy: CopyText = match serde_json::from_value(message) {
+                Ok(copy) => copy,
+                Err(error) => {
+                    eprintln!("flint: malformed copy message from extension {name}: {error}");
+                    return;
+                }
+            };
+            clipboard::copy_text(copy.text, copy.sensitive);
+        }
+        _ => {}
+    }
+}
+
+fn accept_results(state: &SharedState, id: u64, items: Vec<ProcessItem>) -> bool {
+    let mut current = state.0.lock().expect("extension state lock poisoned");
+    if current.latest_id != id {
+        return false;
+    }
+    current.snapshot = Some(Snapshot { id, items });
+    true
+}
+
+fn python_path() -> Option<std::ffi::OsString> {
+    let lib = bundled_lib_dir()?;
+    let mut paths = vec![lib];
+    if let Some(current) = std::env::var_os("PYTHONPATH") {
+        paths.extend(std::env::split_paths(&current));
+    }
+    std::env::join_paths(paths).ok()
+}
+
+fn bundled_lib_dir() -> Option<PathBuf> {
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("share/flint/extensions/lib")));
+    if let Some(path) = bundled.filter(|path| path.is_dir()) {
+        return Some(path);
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("extensions/lib");
+    path.is_dir().then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(key: &str) -> ProcessItem {
+        ProcessItem {
+            key: key.into(),
+            title: key.into(),
+            detail: String::new(),
+            kind: None,
+            action: None,
+            icon: None,
+            score: None,
+            confirm: false,
+        }
+    }
+
+    #[test]
+    fn drops_stale_result_ids() {
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        state.0.lock().unwrap().latest_id = 2;
+
+        assert!(!accept_results(&state, 1, vec![item("stale")]));
+        assert!(state.0.lock().unwrap().snapshot.is_none());
+        assert!(accept_results(&state, 2, vec![item("current")]));
+        assert_eq!(
+            state.0.lock().unwrap().snapshot.as_ref().unwrap().items[0].key,
+            "current"
+        );
+    }
+}

@@ -1,5 +1,7 @@
 //! User configuration, read from `$XDG_CONFIG_HOME/flint/config.toml` on every show.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -27,6 +29,15 @@ pub struct Config {
     pub icon_theme: Option<String>,
     /// Where screenshots are saved; defaults to `Screenshots` in the pictures folder.
     pub screenshot_dir: Option<String>,
+    pub extensions: ExtensionsConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ExtensionsConfig {
+    pub disabled: Vec<String>,
+    #[serde(flatten)]
+    pub settings: BTreeMap<String, toml::Value>,
 }
 
 impl Default for Config {
@@ -40,6 +51,7 @@ impl Default for Config {
             terminal: None,
             icon_theme: None,
             screenshot_dir: None,
+            extensions: ExtensionsConfig::default(),
         }
     }
 }
@@ -58,5 +70,30 @@ impl Config {
             eprintln!("flint: invalid config, using defaults: {e}");
             Self::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_extension_disablement_and_settings() {
+        let config: Config = toml::from_str(
+            r#"
+                [extensions]
+                disabled = ["spotify"]
+
+                [extensions.translate]
+                target = "en"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.extensions.disabled, ["spotify"]);
+        assert_eq!(
+            config.extensions.settings["translate"]["target"].as_str(),
+            Some("en")
+        );
     }
 }

@@ -1,0 +1,11 @@
+name = "hello"
+title = "Hello"
+exec = ["python3", "main.py"]
+search = true
+mode = true
+
+[[command]]
+title = "Clear hello cache"
+detail = "Run the confirmed example command"
+run = ["true"]
+confirm = true

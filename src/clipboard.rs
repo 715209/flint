@@ -2,7 +2,6 @@ use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
 
 /// Puts `text` on the Wayland clipboard; `sensitive` marks it as a password
 /// (adds mime `x-kde-passwordManagerHint` = "secret") so clipboard managers skip it.
-#[allow(dead_code)]
 pub fn copy_text(text: String, sensitive: bool) {
     copy_with_mime(text.into_bytes(), MimeType::Text, sensitive);
 }

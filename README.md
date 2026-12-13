@@ -79,6 +79,11 @@ Files are saved as PNG in `screenshot_dir`. Capture uses `wlr-screencopy`.
 flint reads `~/.config/flint/config.toml` each time it is shown. See
 [`config.example.toml`](config.example.toml) for the options and their defaults.
 
+## Extensions
+
+See the [extension guide](docs/extensions.md) for the manifest, JSON-lines protocol, and
+Python helper.
+
 ## Development
 
 ```sh

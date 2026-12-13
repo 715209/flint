@@ -1,0 +1,545 @@
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
+use crate::apps;
+use crate::providers::{Context, Effect, Icon, Item, Mode, Notify, Provider};
+#[cfg(test)]
+use crate::search::Match;
+use crate::search::Matcher;
+
+use super::host::{Host, ProcessItem};
+use super::icon_cache::IconCache;
+use super::manifest::{Command, Manifest};
+
+const MODE_KEY: &str = "\0extension-mode";
+const COMMAND_KEY_PREFIX: &str = "\0extension-command:";
+const ITEM_KEY_PREFIX: &str = "\0extension-item:";
+const CONFIRM_DETAIL: &str = "Press Enter again to confirm";
+
+static INTERNER: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+
+pub struct ExtensionProvider {
+    manifest: Manifest,
+    host: Option<Host>,
+    icons: IconCache,
+    armed: Option<String>,
+    last_query: Option<String>,
+    last_sent: Option<(String, bool, u64)>,
+}
+
+impl ExtensionProvider {
+    pub fn new(manifest: Manifest, notify: Notify, icons: IconCache) -> Self {
+        let command_icons = manifest
+            .commands
+            .iter()
+            .filter_map(|command| command.icon.clone())
+            .collect::<Vec<_>>();
+        if !command_icons.is_empty() {
+            let icons = icons.clone();
+            std::thread::spawn(move || {
+                for icon in command_icons {
+                    icons.resolve(Some(&icon));
+                }
+            });
+        }
+        let host = Host::new(&manifest, notify.clone(), icons.clone());
+        Self {
+            manifest,
+            host,
+            icons,
+            armed: None,
+            last_query: None,
+            last_sent: None,
+        }
+    }
+
+    fn query_changed(&mut self, query: &str) {
+        if self
+            .last_query
+            .as_deref()
+            .is_some_and(|previous| previous != query)
+        {
+            self.armed = None;
+        }
+        self.last_query = Some(query.to_owned());
+    }
+
+    fn should_send(&mut self, query: &str, mode: bool, generation: u64) -> bool {
+        let current = (query.to_owned(), mode, generation);
+        if self.last_sent.as_ref() == Some(&current) {
+            return false;
+        }
+        self.last_sent = Some(current);
+        true
+    }
+
+    fn command_key(index: usize) -> String {
+        format!("{COMMAND_KEY_PREFIX}{index}")
+    }
+
+    fn command_index(key: &str) -> Option<usize> {
+        key.strip_prefix(COMMAND_KEY_PREFIX)?.parse().ok()
+    }
+
+    fn item_key(key: &str) -> String {
+        format!("{ITEM_KEY_PREFIX}{key}")
+    }
+
+    fn item_key_value(key: &str) -> Option<&str> {
+        key.strip_prefix(ITEM_KEY_PREFIX)
+    }
+
+    fn command_item(&self, index: usize, command: &Command, matcher: &mut Matcher) -> Option<Item> {
+        let matched = matcher.score(&command.title)?;
+        let key = Self::command_key(index);
+        Some(Item {
+            key: key.clone(),
+            title: command.title.clone(),
+            highlight: matched.indices,
+            detail: self.detail_for(&key, &command.detail),
+            kind: "Command",
+            action: "Run",
+            icon: self.icons.get(command.icon.as_deref()),
+            score: matched.score as f32,
+        })
+    }
+
+    fn process_item(
+        &self,
+        item: ProcessItem,
+        matcher: &mut Matcher,
+        mode: bool,
+        score_is_current: bool,
+    ) -> Option<Item> {
+        let (score, highlight) = if mode {
+            (0.0, Vec::new())
+        } else if let Some(score) = item.score {
+            if !score_is_current {
+                return None;
+            }
+            (score, Vec::new())
+        } else {
+            let matched = matcher.score(&item.title)?;
+            (matched.score as f32, matched.indices)
+        };
+        let key = Self::item_key(&item.key);
+        Some(Item {
+            key: key.clone(),
+            title: item.title,
+            highlight,
+            detail: self.detail_for(&key, &item.detail),
+            kind: intern(item.kind.unwrap_or_else(|| self.manifest.title.to_owned())),
+            action: intern(item.action.unwrap_or_else(|| "Open".into())),
+            icon: self.icons.get(item.icon.as_deref()),
+            score,
+        })
+    }
+
+    fn detail_for(&self, key: &str, detail: &str) -> String {
+        if self.armed.as_deref() == Some(key) {
+            CONFIRM_DETAIL.into()
+        } else {
+            detail.into()
+        }
+    }
+
+    fn mode_item(&self, matcher: &mut Matcher) -> Option<Item> {
+        if !self.manifest.mode {
+            return None;
+        }
+        let matched = matcher.score(self.manifest.title)?;
+        Some(Item {
+            key: MODE_KEY.into(),
+            title: self.manifest.title.into(),
+            highlight: matched.indices,
+            detail: String::new(),
+            kind: "Extension",
+            action: "Open",
+            icon: Icon::None,
+            score: matched.score as f32,
+        })
+    }
+
+    fn confirmed(&mut self, key: &str, confirm: bool) -> bool {
+        let armed = self.armed.as_deref() == Some(key);
+        if !armed {
+            self.armed = None;
+        }
+        if confirm && !armed {
+            self.armed = Some(key.into());
+            true
+        } else {
+            self.armed = None;
+            false
+        }
+    }
+
+    fn activate_command(&mut self, index: usize, command: &Command) -> Effect {
+        let key = Self::command_key(index);
+        if self.confirmed(&key, command.confirm) {
+            return Effect::Stay;
+        }
+        match apps::spawn_detached(&command.run, Some(&self.manifest.path)) {
+            Ok(()) => Effect::Hide,
+            Err(error) => {
+                eprintln!(
+                    "flint: cannot run extension command {}: {error}",
+                    command.title
+                );
+                Effect::Hide
+            }
+        }
+    }
+
+    fn activate_item(&mut self, key: &str) -> Effect {
+        let Some(item_key) = Self::item_key_value(key) else {
+            self.armed = None;
+            return Effect::Hide;
+        };
+        let Some(item) = self
+            .host
+            .as_ref()
+            .and_then(Host::snapshot)
+            .and_then(|snapshot| snapshot.items.into_iter().find(|item| item.key == item_key))
+        else {
+            self.armed = None;
+            return Effect::Hide;
+        };
+        if self.confirmed(key, item.confirm) {
+            return Effect::Stay;
+        }
+        match self.host.as_mut().and_then(|host| host.activate(item_key)) {
+            Some(effect) => self.map_effect(&effect),
+            None => Effect::Hide,
+        }
+    }
+
+    fn map_effect(&self, effect: &str) -> Effect {
+        match effect {
+            "stay" => Effect::Stay,
+            "enter" => Effect::Enter(self.manifest.name),
+            _ => Effect::Hide,
+        }
+    }
+}
+
+impl Provider for ExtensionProvider {
+    fn search(&mut self, query: &str, _cx: &Context<'_>) -> Vec<Item> {
+        self.query_changed(query);
+        let mut matcher = Matcher::new(query);
+        let mut rows = self
+            .manifest
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(index, command)| self.command_item(index, command, &mut matcher))
+            .collect::<Vec<_>>();
+        if let Some(item) = self.mode_item(&mut matcher) {
+            rows.push(item);
+        }
+
+        if self.manifest.search {
+            let generation = self.host.as_ref().map_or(0, Host::changed_generation);
+            let should_send = self.should_send(query, false, generation);
+            if should_send
+                && !query.is_empty()
+                && let Some(host) = &mut self.host
+            {
+                host.query(query, false);
+            }
+            let latest_id = self.host.as_ref().map_or(0, Host::latest_id);
+            if let Some(snapshot) = self.host.as_ref().and_then(Host::snapshot) {
+                rows.extend(snapshot.items.into_iter().filter_map(|item| {
+                    self.process_item(item, &mut matcher, false, snapshot.id == latest_id)
+                }));
+            }
+        }
+        rows
+    }
+
+    fn mode(&self) -> Option<Mode> {
+        self.manifest.mode.then_some(Mode {
+            name: self.manifest.name,
+            label: self.manifest.title,
+        })
+    }
+
+    fn list(&mut self, query: &str, _cx: &Context<'_>) -> Vec<Item> {
+        self.query_changed(query);
+        let generation = self.host.as_ref().map_or(0, Host::changed_generation);
+        if self.should_send(query, true, generation)
+            && let Some(host) = &mut self.host
+        {
+            host.query(query, true);
+        }
+        let Some(snapshot) = self.host.as_ref().and_then(Host::snapshot) else {
+            return Vec::new();
+        };
+        let mut matcher = Matcher::new(query);
+        snapshot
+            .items
+            .into_iter()
+            .filter_map(|item| self.process_item(item, &mut matcher, true, true))
+            .collect()
+    }
+
+    fn activate(&mut self, key: &str, _cx: &Context<'_>) -> Effect {
+        if key == MODE_KEY {
+            self.armed = None;
+            return Effect::Enter(self.manifest.name);
+        }
+        if let Some(index) = Self::command_index(key) {
+            let Some(command) = self.manifest.commands.get(index).cloned() else {
+                self.armed = None;
+                return Effect::Hide;
+            };
+            return self.activate_command(index, &command);
+        }
+        self.activate_item(key)
+    }
+
+    fn shown(&mut self) {
+        self.armed = None;
+        self.last_query = None;
+        self.last_sent = None;
+        if let Some(host) = &mut self.host {
+            host.shown();
+        }
+    }
+}
+
+fn intern(value: String) -> &'static str {
+    let strings = INTERNER.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut strings = strings.lock().expect("extension string interner poisoned");
+    if let Some(existing) = strings.get(value.as_str()) {
+        return existing;
+    }
+    let value = Box::leak(value.into_boxed_str());
+    strings.insert(value);
+    value
+}
+
+#[cfg(test)]
+fn scoreless_match(query: &str, title: &str) -> Option<Match> {
+    Matcher::new(query).score(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use iced::futures::StreamExt;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::extensions::host::ProcessItem;
+
+    static TEST_NOTIFY_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_manifest(commands: Vec<Command>) -> Manifest {
+        Manifest {
+            name: "test",
+            title: "Test",
+            path: PathBuf::from("/tmp"),
+            exec: None,
+            search: false,
+            mode: true,
+            commands,
+            settings: serde_json::json!({}),
+        }
+    }
+
+    fn command(confirm: bool) -> Command {
+        Command {
+            title: "Danger".into(),
+            detail: "Details".into(),
+            run: vec!["/bin/true".into()],
+            confirm,
+            icon: None,
+        }
+    }
+
+    fn test_context(config: &Config) -> Context<'_> {
+        Context {
+            config,
+            compositor: None,
+        }
+    }
+
+    #[test]
+    fn interner_reuses_the_same_static_string() {
+        let first = intern("extension-kind-test".into());
+        let second = intern(String::from("extension-kind-test"));
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[test]
+    fn scoreless_items_are_rematched_against_the_current_query() {
+        let matching = scoreless_match("helo", "Hello world").unwrap();
+        let stale = scoreless_match("xyz", "Hello world");
+        assert!(!matching.indices.is_empty());
+        assert!(stale.is_none());
+    }
+
+    #[test]
+    fn confirmation_arms_resets_and_requires_a_second_activation() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        let notify = Notify::new();
+        let config = Config::default();
+        let context = test_context(&config);
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let mut provider =
+            ExtensionProvider::new(test_manifest(vec![command(true)]), notify, icons);
+        let key = ExtensionProvider::command_key(0);
+
+        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        assert_eq!(
+            provider.search("Danger", &context)[0].detail,
+            CONFIRM_DETAIL
+        );
+        assert!(matches!(provider.activate(&key, &context), Effect::Hide));
+        assert!(provider.armed.is_none());
+
+        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        provider.search("different", &context);
+        assert!(provider.armed.is_none());
+        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        provider.shown();
+        assert!(provider.armed.is_none());
+        assert!(matches!(provider.activate(&key, &context), Effect::Stay));
+        assert!(matches!(
+            provider.activate(MODE_KEY, &context),
+            Effect::Enter("test")
+        ));
+        assert!(provider.armed.is_none());
+    }
+
+    #[test]
+    fn process_rows_use_interned_defaults_and_rematched_scores() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        let notify = Notify::new();
+        let config = Config::default();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let provider = ExtensionProvider::new(test_manifest(Vec::new()), notify, icons);
+        let mut matcher = Matcher::new("hello");
+        let row = provider
+            .process_item(
+                ProcessItem {
+                    key: "key".into(),
+                    title: "Hello result".into(),
+                    detail: String::new(),
+                    kind: None,
+                    action: None,
+                    icon: None,
+                    score: None,
+                    confirm: false,
+                },
+                &mut matcher,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(row.kind, "Test");
+        assert_eq!(row.action, "Open");
+        assert!(!row.highlight.is_empty());
+
+        let mut matcher = Matcher::new("unmatched");
+        assert!(
+            provider
+                .process_item(
+                    ProcessItem {
+                        key: "key".into(),
+                        title: "Hello result".into(),
+                        detail: String::new(),
+                        kind: None,
+                        action: None,
+                        icon: None,
+                        score: None,
+                        confirm: false,
+                    },
+                    &mut matcher,
+                    false,
+                    true,
+                )
+                .is_none()
+        );
+
+        let mut matcher = Matcher::new("hello");
+        assert!(
+            provider
+                .process_item(
+                    ProcessItem {
+                        key: "scored".into(),
+                        title: "Hello result".into(),
+                        detail: String::new(),
+                        kind: None,
+                        action: None,
+                        icon: None,
+                        score: Some(100.0),
+                        confirm: false,
+                    },
+                    &mut matcher,
+                    false,
+                    false,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn example_process_answers_queries_notifies_and_returns_stay() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("skipping Python extension integration test: python3 not found");
+            return;
+        }
+        let notify = Notify::new();
+        let config = Config::default();
+        let context = test_context(&config);
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let manifest = Manifest {
+            name: "hello",
+            title: "Hello",
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/examples/hello"),
+            exec: Some(vec!["python3".into(), "main.py".into()]),
+            search: true,
+            mode: true,
+            commands: Vec::new(),
+            settings: serde_json::json!({}),
+        };
+        let mut provider = ExtensionProvider::new(manifest, notify.clone(), icons);
+
+        let mut changes = crate::providers::changes();
+        let (send, receive) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let changed = iced::futures::executor::block_on(changes.next()).is_some();
+            let _ = send.send(changed);
+        });
+        provider.search("hello", &context);
+        let notified = receive.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !notified {
+            notify.changed();
+        }
+        waiter.join().unwrap();
+        assert!(notified, "example process did not notify after results");
+
+        let rows = provider.search("hello", &context);
+        assert_eq!(provider.host.as_ref().unwrap().latest_id(), 1);
+        assert!(
+            rows.iter()
+                .any(|row| row.title == "Hello from an extension")
+        );
+        provider.search("hello", &context);
+        assert_eq!(provider.host.as_ref().unwrap().latest_id(), 1);
+        assert!(matches!(
+            provider.activate(&ExtensionProvider::item_key("hello-result"), &context),
+            Effect::Stay
+        ));
+    }
+}

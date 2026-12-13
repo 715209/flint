@@ -26,7 +26,6 @@ impl Notify {
         Self { sender }
     }
 
-    #[allow(dead_code)]
     pub fn changed(&self) {
         let _ = self.sender.unbounded_send(());
     }
@@ -82,9 +81,7 @@ pub struct Context<'a> {
 
 pub enum Effect {
     Hide,
-    #[allow(dead_code)]
     Stay,
-    #[allow(dead_code)]
     Enter(&'static str),
     Screenshot(Kind),
 }
@@ -114,8 +111,9 @@ pub trait Provider: Send {
 
 /// Every provider, in registration order. New providers add one line here.
 pub fn all(notify: Notify) -> Vec<Box<dyn Provider>> {
-    let _ = &notify;
-    vec![Box::new(screenshot::Screenshots)]
+    let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(screenshot::Screenshots)];
+    providers.extend(crate::extensions::load(notify.clone(), &Config::load()));
+    providers
 }
 
 pub fn rank_mode(

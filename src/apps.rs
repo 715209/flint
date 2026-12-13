@@ -149,7 +149,7 @@ fn terminal_command(
 
 /// Spawns `argv` in its own session with null stdio, reparented to init so it is neither
 /// killed with flint nor left behind as a zombie.
-fn spawn_detached(argv: &[String], dir: Option<&Path>) -> io::Result<()> {
+pub(crate) fn spawn_detached(argv: &[String], dir: Option<&Path>) -> io::Result<()> {
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -661,6 +661,12 @@ fn load_icon(path: &Path) -> Option<image::Handle> {
         rasterize_png(&data).or_else(|| rasterize_svg(&data, path))
     }?;
     Some(image::Handle::from_rgba(ICON_PX, ICON_PX, rgba))
+}
+
+pub(crate) fn load_extension_icon(icon: &str, config: &Config) -> Option<image::Handle> {
+    let themes = icon_themes(config);
+    let path = resolve_icon(icon, &themes)?;
+    load_icon(&path)
 }
 
 /// The size and offset that fit `width`x`height` centered into the icon square.
