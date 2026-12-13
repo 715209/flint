@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -340,7 +341,12 @@ fn spawn(
         notify,
         icons,
     } = context;
-    let mut command = Command::new(&argv[0]);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let executable =
+        resolve_executable(&argv[0], directory, exe_dir.as_deref(), is_executable_file);
+    let mut command = Command::new(executable);
     command
         .args(&argv[1..])
         .current_dir(directory)
@@ -389,6 +395,36 @@ fn spawn(
         alive,
         sender,
     })
+}
+
+fn resolve_executable(
+    program: &str,
+    extension_dir: &Path,
+    exe_dir: Option<&Path>,
+    is_executable: impl FnOnce(&Path) -> bool,
+) -> PathBuf {
+    let program_path = Path::new(program);
+    if program.contains('/') {
+        if program_path.is_absolute() {
+            program_path.to_path_buf()
+        } else {
+            extension_dir.join(program_path)
+        }
+    } else if let Some(exe_dir) = exe_dir {
+        let candidate = exe_dir.join(program);
+        if is_executable(&candidate) {
+            candidate
+        } else {
+            program_path.to_path_buf()
+        }
+    } else {
+        program_path.to_path_buf()
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 fn writer_loop(mut stdin: impl Write, receiver: mpsc::Receiver<Value>, name: &'static str) {
@@ -722,6 +758,39 @@ mod tests {
             assert!(Instant::now() < deadline, "extension child was not reaped");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn resolves_bundled_executable_before_path() {
+        let extension_dir = Path::new("/home/user/extensions/hello");
+        let exe_dir = Path::new("/opt/flint/bin");
+        let bundled = exe_dir.join("flint-ext-hello");
+
+        assert_eq!(
+            resolve_executable(
+                "flint-ext-hello",
+                extension_dir,
+                Some(exe_dir),
+                |candidate| candidate == bundled
+            ),
+            bundled
+        );
+        assert_eq!(
+            resolve_executable("flint-ext-hello", extension_dir, Some(exe_dir), |_| false),
+            PathBuf::from("flint-ext-hello")
+        );
+        assert_eq!(
+            resolve_executable("bin/hello", extension_dir, Some(exe_dir), |_| panic!(
+                "relative paths with a slash do not use the exe directory"
+            )),
+            extension_dir.join("bin/hello")
+        );
+        assert_eq!(
+            resolve_executable("/usr/bin/hello", extension_dir, Some(exe_dir), |_| panic!(
+                "absolute paths do not use the exe directory"
+            )),
+            PathBuf::from("/usr/bin/hello")
+        );
     }
 
     #[test]
