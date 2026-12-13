@@ -11,16 +11,17 @@ use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 const ENDPOINT: &str = "https://speed.cloudflare.com";
 const PING_BYTES: u64 = 1_000;
 const PING_TRIES: usize = 3;
-// Measure over a time window so slow links get a speed instead of a timeout.
-const DOWNLOAD_WINDOW: Duration = Duration::from_secs(10);
-const UPLOAD_WINDOW: Duration = Duration::from_secs(10);
+// Measure over a short time window: long enough for TCP ramp-up, short enough that
+// repeated runs stay under Cloudflare's per-IP volume cap.
+const DOWNLOAD_WINDOW: Duration = Duration::from_secs(5);
+const UPLOAD_WINDOW: Duration = Duration::from_secs(5);
 // Start small so slow uplinks finish a chunk inside the window, then double up to a cap
 // so fast links are not all round trips.
 const UPLOAD_CHUNK_MIN: usize = 64_000;
-const UPLOAD_CHUNK_MAX: usize = 8_000_000;
-// Asked for up front; reading stops at the window, so fast links never receive it all.
-// (Cloudflare rejects larger requests with 403.)
-const DOWNLOAD_BYTES: u64 = 25_000_000;
+const UPLOAD_CHUNK_MAX: usize = 16_000_000;
+// Asked for up front per request; reading stops at the window, so fast links never
+// receive it all. (Cloudflare rejects larger requests with 403.)
+const DOWNLOAD_BYTES: u64 = 50_000_000;
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY: &str = "speedtest";
@@ -191,6 +192,13 @@ fn cancelled(stop: &AtomicBool) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
+fn transfer_error(error: ureq::Error) -> String {
+    if matches!(error, ureq::Error::StatusCode(429)) {
+        return "rate limited by Cloudflare — wait a few minutes and try again".into();
+    }
+    error.to_string()
+}
+
 /// Downloads on a few connections at once until the window ends or the measurement is
 /// cancelled: one response is too short to measure a fast link, so each connection asks
 /// for the next as soon as the previous body ends.
@@ -218,7 +226,7 @@ fn download_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> 
                     Err(error) => {
                         let mut first = first_error.lock().unwrap();
                         if first.is_none() {
-                            *first = Some(error.to_string());
+                            *first = Some(transfer_error(error));
                         }
                         break;
                     }
@@ -275,6 +283,7 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
             let mut chunk = UPLOAD_CHUNK_MIN;
             let mut sent = 0u64;
             let mut transfer = Duration::ZERO;
+            let payload = vec![0u8; UPLOAD_CHUNK_MAX];
             loop {
                 let elapsed = start.elapsed();
                 if cancelled(&stop) || elapsed >= UPLOAD_WINDOW {
@@ -292,22 +301,21 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
                         break;
                     }
                 }
-                let payload = vec![0u8; chunk];
                 let post = Instant::now();
                 match TRANSFERS
                     .post(format!("{ENDPOINT}/__up"))
-                    .send(&payload[..])
+                    .send(&payload[..chunk])
                 {
                     Ok(_) => {
                         transfer += post.elapsed();
-                        sent += payload.len() as u64;
-                        moved.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        sent += chunk as u64;
+                        moved.fetch_add(chunk as u64, Ordering::Relaxed);
                         chunk = (chunk * 2).min(UPLOAD_CHUNK_MAX);
                     }
                     Err(error) => {
                         let mut first = first_error.lock().unwrap();
                         if first.is_none() {
-                            *first = Some(error.to_string());
+                            *first = Some(transfer_error(error));
                         }
                         break;
                     }
@@ -351,7 +359,7 @@ fn measure_ping(stop: &AtomicBool) -> Result<Duration, String> {
                     best = Some(best.map_or(elapsed, |b| b.min(elapsed)));
                 }
             }
-            Err(error) => last_error = error.to_string(),
+            Err(error) => last_error = transfer_error(error),
         }
     }
     best.ok_or(last_error)
