@@ -789,6 +789,8 @@ impl Flint {
         let action = match (shortcut, self.pane) {
             (None, Pane::Subject) => row.actions.first(),
             (None, Pane::Action) => self.actions().get(self.action_selected).copied(),
+            // While a filter is being typed, Delete edits it.
+            (Some(_), Pane::Action) if !self.action_query.is_empty() => None,
             (Some(_), _) => row.actions.iter().find(|a| a.shortcut == shortcut),
         };
         let Some(action) = action.map(|action| action.id) else {
