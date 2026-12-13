@@ -6,22 +6,24 @@ use std::path::PathBuf;
 
 use crate::screenshot::Kind;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Toggle,
-    Show,
+    Show(Option<String>),
     Hide,
     Quit,
     Screenshot(Kind),
 }
 
 impl Command {
-    /// Parses a command line such as `toggle` or `screenshot region`.
+    /// Parses a command line such as `toggle` or `show clipboard`.
     pub fn parse(s: &str) -> Option<Self> {
         let mut words = s.split_whitespace();
-        let command = match (words.next()?, words.next()) {
+        let first = words.next()?;
+        let second = words.next();
+        let command = match (first, second) {
             ("toggle", None) => Self::Toggle,
-            ("show", None) => Self::Show,
+            ("show", mode) => Self::Show(mode.map(str::to_owned)),
             ("hide", None) => Self::Hide,
             ("quit", None) => Self::Quit,
             ("screenshot", Some(kind)) => Self::Screenshot(Kind::parse(kind)?),
@@ -30,10 +32,11 @@ impl Command {
         words.next().is_none().then_some(command)
     }
 
-    fn line(self) -> String {
+    fn line(&self) -> String {
         match self {
             Self::Toggle => "toggle".into(),
-            Self::Show => "show".into(),
+            Self::Show(None) => "show".into(),
+            Self::Show(Some(mode)) => format!("show {mode}"),
             Self::Hide => "hide".into(),
             Self::Quit => "quit".into(),
             Self::Screenshot(kind) => format!("screenshot {}", kind.as_str()),
@@ -87,7 +90,13 @@ mod tests {
 
     #[test]
     fn commands_round_trip_and_reject_junk() {
-        let mut all = vec![Command::Toggle, Command::Show, Command::Hide, Command::Quit];
+        let mut all = vec![
+            Command::Toggle,
+            Command::Show(None),
+            Command::Show(Some("clipboard".into())),
+            Command::Hide,
+            Command::Quit,
+        ];
         all.extend(Kind::ALL.map(Command::Screenshot));
         for command in all {
             assert_eq!(Command::parse(&command.line()), Some(command));
@@ -98,8 +107,14 @@ mod tests {
             "screenshot moon",
             "toggle now",
             "screenshot region x",
+            "show a b",
         ] {
             assert_eq!(Command::parse(junk), None, "{junk:?}");
         }
+        assert_eq!(Command::parse("show"), Some(Command::Show(None)));
+        assert_eq!(
+            Command::parse("show clipboard"),
+            Some(Command::Show(Some("clipboard".into())))
+        );
     }
 }

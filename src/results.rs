@@ -3,9 +3,8 @@
 use crate::apps::AppIndex;
 use crate::compositor::WindowInfo;
 use crate::history::History;
-use crate::screenshot::Kind;
+use crate::providers::{Context, Icon, Item, Provider};
 use crate::search::Matcher;
-use iced::widget::image;
 
 /// Upper bound on ranked results kept per query; the list scrolls within these.
 const MAX_RESULTS: usize = 50;
@@ -15,30 +14,32 @@ pub enum Target {
     /// Index into [`AppIndex::apps`].
     App(usize),
     Window(u64),
-    Screenshot(Kind),
+    Provider {
+        provider: usize,
+        key: String,
+    },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Row {
     pub target: Target,
     pub title: String,
     /// Char indices of `title` to highlight, ascending.
     pub highlight: Vec<u32>,
     pub detail: String,
-    pub icon: Option<image::Handle>,
+    pub kind: &'static str,
+    pub action: &'static str,
+    pub icon: Icon,
 }
 
-impl Row {
-    pub fn kind(&self) -> &'static str {
-        match self.target {
-            Target::App(_) => "Application",
-            Target::Window(_) => "Window",
-            Target::Screenshot(_) => "Command",
-        }
-    }
-}
-
-pub fn rank(query: &str, index: &AppIndex, windows: &[WindowInfo], history: &History) -> Vec<Row> {
+pub fn rank(
+    query: &str,
+    index: &AppIndex,
+    windows: &[WindowInfo],
+    history: &History,
+    providers: &mut [Box<dyn Provider>],
+    cx: &Context<'_>,
+) -> Vec<Row> {
     let query = query.trim();
     let mut scored: Vec<(f32, Row)> = Vec::new();
 
@@ -103,29 +104,48 @@ pub fn rank(query: &str, index: &AppIndex, windows: &[WindowInfo], history: &His
                     },
                     highlight,
                     detail: window.workspace.clone(),
-                    icon: index.by_app_id(&window.app_id).and_then(|a| a.icon.clone()),
+                    kind: "Window",
+                    action: "Focus",
+                    icon: index
+                        .by_app_id(&window.app_id)
+                        .and_then(|a| a.icon.clone())
+                        .map_or(Icon::None, Icon::Image),
                 },
             ));
         }
-        for kind in Kind::ALL {
-            if let Some(m) = matcher.score(kind.title()) {
-                scored.push((
-                    m.score as f32,
-                    Row {
-                        target: Target::Screenshot(kind),
-                        title: kind.title().to_string(),
-                        highlight: m.indices,
-                        detail: kind.detail().to_string(),
-                        icon: None,
-                    },
-                ));
-            }
-        }
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
 
+    for (provider, provider_impl) in providers.iter_mut().enumerate() {
+        for item in provider_impl.search(query, cx) {
+            scored.push((item.score, provider_row(provider, item)));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0).then_with(|| {
+            if query.is_empty() {
+                a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
     scored.truncate(MAX_RESULTS);
     scored.into_iter().map(|(_, row)| row).collect()
+}
+
+fn provider_row(provider: usize, item: Item) -> Row {
+    Row {
+        target: Target::Provider {
+            provider,
+            key: item.key,
+        },
+        title: item.title,
+        highlight: item.highlight,
+        detail: item.detail,
+        kind: item.kind,
+        action: item.action,
+        icon: item.icon,
+    }
 }
 
 /// Whether every word of `query` starts some word of `text`, ignoring case and accents.
@@ -155,23 +175,36 @@ fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
             .clone()
             .or_else(|| app.comment.clone())
             .unwrap_or_default(),
-        icon: app.icon.clone(),
+        kind: "Application",
+        action: "Open",
+        icon: app.icon.clone().map_or(Icon::None, Icon::Image),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::providers::screenshot::Screenshots;
 
     #[test]
     fn screenshot_commands_appear_only_when_searched() {
         let (index, history) = (AppIndex::default(), History::default());
-        assert!(rank("", &index, &[], &history).is_empty());
-        let rows = rank("shot", &index, &[], &history);
+        let config = Config::default();
+        let cx = Context {
+            config: &config,
+            compositor: None,
+        };
+        let mut providers = vec![Box::new(Screenshots) as Box<dyn Provider>];
+        assert!(rank("", &index, &[], &history, &mut providers, &cx).is_empty());
+        let rows = rank("shot", &index, &[], &history, &mut providers, &cx);
         assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|r| r.kind() == "Command"));
-        let rows = rank("shot reg", &index, &[], &history);
-        assert!(matches!(rows[0].target, Target::Screenshot(Kind::Region)));
+        assert!(rows.iter().all(|r| r.kind == "Command"));
+        let rows = rank("shot reg", &index, &[], &history, &mut providers, &cx);
+        assert!(matches!(
+            &rows[0].target,
+            Target::Provider { key, .. } if key == "region"
+        ));
     }
 
     #[test]
