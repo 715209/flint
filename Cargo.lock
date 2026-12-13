@@ -1066,6 +1066,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fend-core"
+version = "1.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bf10938a7681e32b5b7d82ada720a04837f120e671c1e653309053e92c9e1e2"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1093,6 +1099,7 @@ name = "flint"
 version = "0.1.0"
 dependencies = [
  "dirs 7.0.0",
+ "fend-core",
  "freedesktop-icons",
  "iced",
  "iced_layershell",
