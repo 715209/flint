@@ -61,6 +61,22 @@ binds {
 `flint quit` control it over a Unix socket at `$XDG_RUNTIME_DIR/flint.sock`. A mode name opens
 the launcher directly in that provider's mode.
 
+### Pick from stdin (dmenu)
+
+Replace `dmenu` or `fuzzel --dmenu` in a script with `flint dmenu [-p TEXT]`.
+It reads one choice per line, waits for Enter, then prints the selected line
+and exits with status 0. If no rows match, Enter prints what you typed instead.
+Escape or closing the launcher exits with status 1 and prints nothing. Opening
+a new dmenu request cancels the previous one. `--prompt` is an alias for `-p`;
+`-i`, `-l N`, and `--dmenu` are accepted for compatibility but ignored.
+
+For example, run this script from a niri binding to pick an output:
+
+```sh
+#!/bin/sh
+niri msg --json outputs | jq -r 'keys[]' | flint dmenu -p 'Pick an output'
+```
+
 ### Screenshots
 
 Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
@@ -73,6 +89,25 @@ Type `shot` in the launcher, or run `flint screenshot region|window|screen`.
   file goes to niri's `screenshot-path`.
 
 Files are saved as PNG in `screenshot_dir`. Capture uses `wlr-screencopy`.
+
+### Clipboard history
+
+Type `clipboard` in the launcher and open **Clipboard history**, or run `flint show clipboard`
+to open the clipboard mode directly.
+
+- Watches the Wayland clipboard via `ext-data-control-v1` (falling back to
+  `zwlr_data_control_manager_v1`) and records recent text, links, hex colors, and PNG images.
+- Entries tagged with `x-kde-passwordManagerHint` (password managers and sensitive copies) are
+  skipped and never stored.
+- Press Enter on an entry to copy it back to the clipboard.
+- Stored under `$XDG_DATA_HOME/flint/clipboard/` (mode `0700`, files `0600`). Configure
+  `[clipboard]` (`enabled`, `max_entries`) in `config.toml`.
+
+### Calculator
+
+Type a math expression, percentage, base conversion, or unit conversion directly in the main
+search (e.g. `1920*1.5+84`, `5 ft to cm`, `0xff to decimal`, `20% of 150`). The answer appears
+pinned at the top; press Enter to copy the plain result to the clipboard.
 
 ## Configuration
 
@@ -96,6 +131,46 @@ are sent to Google Translate. Press Enter on a translation to copy it and close 
 target = "en"
 alt_target = "nl" # Used when the detected source is already the target.
 ```
+
+### Web search
+
+Type a prefix and some text, such as `g flint launcher` or `gh wayland`. The built-in
+prefixes are `g` (Google), `ddg` (DuckDuckGo), `gh` (GitHub), `yt` (YouTube),
+`w` (Wikipedia), `nix` (NixOS packages), `nixopt` (NixOS options), `hm` (Home Manager
+options), `crates` (crates.io), and `rs` (docs.rs). Other queries get a low-priority web
+search row, and URLs and domains such as `example.com` also get an Open row.
+Both actions use `xdg-open`.
+
+Add or override prefixes with HTTP(S) URL templates containing `{query}`, and set
+the default prefix for the fallback search (defaults to `g`):
+
+```toml
+[extensions.websearch]
+default = "ddg"
+engines = { mdn = "https://developer.mozilla.org/en-US/search?q={query}" }
+```
+
+### Emoji and symbols
+
+Open **Emoji** from the launcher or run `flint show emoji`. Filter by name or
+shortcode (for example, `grin face` or `tada`), or use `:fire` in the main search.
+The picker also matches typed symbols like `±`. Press Enter to copy the selected
+character. The picker works offline and has no extension settings.
+
+### Bluetooth
+
+Open Bluetooth mode with `flint show bluetooth` or by selecting **Bluetooth** in
+main search. Toggle the adapter's power, or connect and disconnect paired devices.
+You can also search for a paired device by name directly from main search. Connected
+devices show their battery level when BlueZ reports it.
+
+Requires BlueZ on the system bus. There are no `[extensions.bluetooth]` settings.
+
+### Power
+
+Search for `lock`, `sleep`, `log out`, `restart`, `power off`, or
+`reboot to firmware`. Log out, reboot, shutdown, and reboot to firmware require a
+second Enter to confirm. Power runs no background process and has no settings.
 
 ## Development
 
