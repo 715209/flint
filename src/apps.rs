@@ -41,6 +41,8 @@ pub struct FileSlot {
     /// Index in the arguments the file is inserted at.
     at: usize,
     url: bool,
+    /// Byte offset in that argument for a code inside one, as in `--file=%f`.
+    within: Option<usize>,
 }
 
 /// One `[Desktop Action …]` of an app, e.g. "New Private Window".
@@ -182,11 +184,20 @@ pub fn launch_with_file(app: &App, file: &str, config: &Config) -> io::Result<()
 
 fn with_file(exec: &[String], slot: Option<FileSlot>, file: &str) -> Vec<String> {
     let mut exec = exec.to_vec();
-    match slot {
-        Some(FileSlot { at, url: true }) => exec.insert(at, file_uri(file)),
-        Some(FileSlot { at, url: false }) => exec.insert(at, file.to_owned()),
-        None if exec.is_empty() => {}
-        None => exec.push(file.to_owned()),
+    let Some(slot) = slot else {
+        if !exec.is_empty() {
+            exec.push(file.to_owned());
+        }
+        return exec;
+    };
+    let file = if slot.url {
+        file_uri(file)
+    } else {
+        file.to_owned()
+    };
+    match slot.within {
+        Some(offset) => exec[slot.at].insert_str(offset, &file),
+        None => exec.insert(slot.at, file),
     }
     exec
 }
@@ -638,6 +649,7 @@ fn parse_exec(
             slot = slot.or(Some(FileSlot {
                 at: args.len(),
                 url: arg.eq_ignore_ascii_case("%u"),
+                within: None,
             }));
             continue;
         }
@@ -653,6 +665,7 @@ fn parse_exec(
             continue;
         }
         let mut expanded = String::new();
+        let mut within = None;
         let mut chars = arg.chars();
         while let Some(c) = chars.next() {
             if c != '%' {
@@ -663,10 +676,20 @@ fn parse_exec(
                 Some('%') => expanded.push('%'),
                 Some('c') => expanded.push_str(name),
                 Some('k') => expanded.push_str(&path.to_string_lossy()),
+                Some(code @ ('f' | 'F' | 'u' | 'U')) if slot.is_none() && within.is_none() => {
+                    within = Some((expanded.len(), code.eq_ignore_ascii_case(&'u')));
+                }
                 _ => {}
             }
         }
-        if !expanded.is_empty() {
+        if let Some((offset, url)) = within {
+            slot = Some(FileSlot {
+                at: args.len(),
+                url,
+                within: Some(offset),
+            });
+        }
+        if !expanded.is_empty() || within.is_some() {
             args.push(expanded);
         }
     }
@@ -1140,6 +1163,10 @@ pub(crate) mod tests {
             command("firefox %u --name fx", "/a b.pdf"),
             ["firefox", "file:///a%20b.pdf", "--name", "fx"]
         );
+        assert_eq!(
+            command("app --file=%f --name=%c", "/a b"),
+            ["app", "--file=/a b", "--name=n"]
+        );
         // Only the first code is a place for the file.
         assert_eq!(command("app %f %U", "/a"), ["app", "/a"]);
         // No code: the file goes last.
@@ -1203,7 +1230,11 @@ pub(crate) mod tests {
         let app = |id: &str, mime_types: &[&str], slot: bool| App {
             id: id.into(),
             mime_types: mime_types.iter().map(|m| m.to_string()).collect(),
-            file_slot: slot.then_some(FileSlot { at: 1, url: false }),
+            file_slot: slot.then_some(FileSlot {
+                at: 1,
+                url: false,
+                within: None,
+            }),
             ..App::default()
         };
         let index = AppIndex {
