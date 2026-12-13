@@ -43,10 +43,6 @@ const FADE_RISE: f32 = 6.0;
 const SELECTION_SLIDE: Duration = Duration::from_millis(70);
 
 const INTER: Font = Font::with_name("Inter");
-const INTER_MEDIUM: Font = Font {
-    weight: font::Weight::Medium,
-    ..INTER
-};
 const INTER_SEMIBOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..INTER
@@ -64,7 +60,6 @@ pub fn run() -> Result<(), iced_layershell::Error> {
         ..Default::default()
     })
     .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
-    .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
     .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
     .default_font(INTER)
     .antialiasing(true)
