@@ -36,6 +36,42 @@ impl Shot {
             rgba,
         }
     }
+
+    /// Turns a frame in the output's native orientation the way it is shown on screen.
+    fn oriented(self, transform: wl_output::Transform) -> Shot {
+        use wl_output::Transform;
+        let (turns, flip) = match transform {
+            Transform::_90 => (3, false),
+            Transform::_180 => (2, false),
+            Transform::_270 => (1, false),
+            Transform::Flipped => (0, true),
+            Transform::Flipped90 => (1, true),
+            Transform::Flipped180 => (2, true),
+            Transform::Flipped270 => (3, true),
+            _ => return self,
+        };
+        let (w, h) = (self.width, self.height);
+        let (width, height) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+        let mut rgba = Vec::with_capacity(self.rgba.len());
+        for y in 0..height {
+            for x in 0..width {
+                let (sx, sy) = match turns {
+                    0 => (x, y),
+                    1 => (w - 1 - y, x),
+                    2 => (w - 1 - x, h - 1 - y),
+                    _ => (y, h - 1 - x),
+                };
+                let sx = if flip { w - 1 - sx } else { sx };
+                let at = ((sy * w + sx) * 4) as usize;
+                rgba.extend_from_slice(&self.rgba[at..at + 4]);
+            }
+        }
+        Shot {
+            width,
+            height,
+            rgba,
+        }
+    }
 }
 
 /// Captures one output without the cursor: the one called `name`, or the first one.
@@ -55,12 +91,12 @@ pub fn output(name: Option<&str>) -> io::Result<(String, Shot)> {
         .manager
         .clone()
         .ok_or_else(|| unsupported("the compositor does not support wlr-screencopy"))?;
-    let (output, output_name) = state
+    let (output, output_name, transform) = state
         .outputs
         .iter()
-        .find(|(_, n)| name.is_none() || n.as_deref() == name)
+        .find(|(_, n, _)| name.is_none() || n.as_deref() == name)
         .or(state.outputs.first())
-        .map(|(o, n)| (o.clone(), n.clone().unwrap_or_default()))
+        .map(|(o, n, t)| (o.clone(), n.clone().unwrap_or_default(), *t))
         .ok_or_else(|| io::Error::other("no outputs"))?;
 
     manager.capture_output(0, &output, &qh, ());
@@ -69,7 +105,8 @@ pub fn output(name: Option<&str>) -> io::Result<(String, Shot)> {
             .blocking_dispatch(&mut state)
             .map_err(io::Error::other)?;
     }
-    state.result.take().unwrap().map(|shot| (output_name, shot))
+    let shot = state.result.take().unwrap()?;
+    Ok((output_name, shot.oriented(transform)))
 }
 
 fn unsupported(message: &str) -> io::Error {
@@ -80,7 +117,8 @@ fn unsupported(message: &str) -> io::Error {
 struct State {
     shm: Option<wl_shm::WlShm>,
     manager: Option<ZwlrScreencopyManagerV1>,
-    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+    /// Each output with its name and how the compositor rotates it.
+    outputs: Vec<(wl_output::WlOutput, Option<String>, wl_output::Transform)>,
     /// The shm buffer layout the compositor asked for.
     layout: Option<Layout>,
     buffer: Option<(wl_buffer::WlBuffer, memmap2::MmapMut)>,
@@ -221,9 +259,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
             "wl_output" => {
                 let index = state.outputs.len();
-                state
-                    .outputs
-                    .push((registry.bind(name, version.min(4), qh, index), None));
+                state.outputs.push((
+                    registry.bind(name, version.min(4), qh, index),
+                    None,
+                    wl_output::Transform::Normal,
+                ));
             }
             "zwlr_screencopy_manager_v1" => {
                 state.manager = Some(registry.bind(name, version.min(3), qh, ()));
@@ -242,8 +282,13 @@ impl Dispatch<wl_output::WlOutput, usize> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Name { name } = event {
-            state.outputs[*index].1 = Some(name);
+        match event {
+            wl_output::Event::Name { name } => state.outputs[*index].1 = Some(name),
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(transform),
+                ..
+            } => state.outputs[*index].2 = transform,
+            _ => {}
         }
     }
 }
