@@ -7,6 +7,7 @@ use crate::search::Matcher;
 use super::{Context, Effect, Icon, Item, MAX_MODE_ROWS, Mode, Provider};
 
 pub const NAME: &str = "dmenu";
+const MAX_PROMPT_CHARS: usize = 32;
 
 #[derive(Clone, Default)]
 pub struct Dmenu {
@@ -44,14 +45,19 @@ impl Provider for Dmenu {
     fn mode(&self) -> Option<Mode<'_>> {
         let pending = self.pending.lock().unwrap();
         let session = pending.as_ref()?;
-        Some(Mode {
-            name: NAME,
-            label: session
-                .request
-                .prompt
-                .clone()
-                .map_or("Select".into(), Into::into),
-        })
+        let label = match session.request.prompt.as_deref() {
+            None => "Select".into(),
+            Some(prompt) => {
+                let mut chars = prompt.char_indices();
+                match chars.nth(MAX_PROMPT_CHARS - 1) {
+                    Some((end, _)) if chars.next().is_some() => {
+                        format!("{}…", &prompt[..end]).into()
+                    }
+                    _ => prompt.to_owned().into(),
+                }
+            }
+        };
+        Some(Mode { name: NAME, label })
     }
 
     fn list(&mut self, query: &str, _cx: &Context) -> Vec<Item> {
@@ -138,6 +144,21 @@ mod tests {
             reply,
         };
         (session, receiver)
+    }
+
+    #[test]
+    fn mode_caps_long_prompts_on_character_boundaries() {
+        let dmenu = Dmenu::default();
+        let exact = "雪".repeat(MAX_PROMPT_CHARS);
+        let (session, _) = request([], Some(&exact));
+        dmenu.open(session);
+        assert_eq!(dmenu.mode().unwrap().label, exact);
+
+        let long = format!("{exact}続");
+        let (session, _) = request([], Some(&long));
+        dmenu.open(session);
+        let label = dmenu.mode().unwrap().label;
+        assert_eq!(label, format!("{}…", "雪".repeat(MAX_PROMPT_CHARS - 1)));
     }
 
     #[test]
