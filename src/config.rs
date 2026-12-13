@@ -25,6 +25,8 @@ pub struct Config {
     pub animations: bool,
     /// How solid the panels are, from 0 (see-through) to 1 (opaque).
     pub opacity: f32,
+    /// Ask the compositor to blur what is behind the panels.
+    pub blur: bool,
     /// Show the available keys under the tiles.
     pub key_hints: bool,
     /// Terminal used for `Terminal=true` desktop entries, e.g. `"alacritty -e"`.
@@ -71,6 +73,7 @@ impl Default for Config {
             max_results: 8,
             animations: true,
             opacity: 0.85,
+            blur: true,
             key_hints: false,
             terminal: None,
             icon_theme: None,

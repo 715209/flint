@@ -19,9 +19,12 @@ max_results = 8
 # Fade the launcher in and slide the selection between rows.
 animations = true
 
-# How solid the panels are, from 0 (see-through) to 1 (opaque). Blurring what is behind them is
-# up to the compositor.
+# How solid the panels are, from 0 (see-through) to 1 (opaque).
 opacity = 0.85
+
+# Ask the compositor to blur what is behind the panels. Compositors without
+# ext-background-effect ignore it; how strong the blur is is theirs to set.
+blur = true
 
 # Show the available keys under the tiles.
 key_hints = false

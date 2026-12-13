@@ -14,7 +14,7 @@ serde_json = "1.0.157"
 [dependencies]
 dirs = "7.0.0"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "thread-pool", "advanced", "wayland"] }
-iced_layershell = "0.19"
+iced_exwlshell = "0.21.4"
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 niri-ipc = "26.4"

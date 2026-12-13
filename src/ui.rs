@@ -18,11 +18,12 @@ use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription,
     Task, Vector, border, font, keyboard, window,
 };
-use iced_layershell::reexport::{
-    Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
+use iced_exwlshell::reexport::{
+    Anchor, BlurOption, BlurRegion, KeyboardInteractivity, Layer, LayerSize, Margin,
+    NewLayerShellSettings, OutputOption,
 };
-use iced_layershell::settings::{LayerShellSettings, StartMode};
-use iced_layershell::to_layer_message;
+use iced_exwlshell::settings::{LayerShellSettings, StartMode};
+use iced_exwlshell::to_layer_message;
 
 use crate::apps::{self, AppIndex};
 use crate::capture::{self, Shot};
@@ -48,6 +49,9 @@ const CARD_PADDING: f32 = 12.0;
 const HINTS_HEIGHT: f32 = 28.0;
 /// Space between the tiles and the list below them.
 const LIST_GAP: f32 = 12.0;
+const PANEL_RADIUS: f32 = 14.0;
+/// Height of the "No results" line that stands in for an empty list.
+const EMPTY_HEIGHT: f32 = 42.0;
 /// Transparent space around the panel that the shadow is drawn into.
 const SHADOW_MARGIN: f32 = 32.0;
 /// Distance from the top of the screen to the panel.
@@ -68,8 +72,8 @@ const INTER_SEMIBOLD: Font = Font {
     ..INTER
 };
 
-pub fn run() -> Result<(), iced_layershell::Error> {
-    iced_layershell::daemon(
+pub fn run() -> Result<(), iced_exwlshell::Error> {
+    iced_exwlshell::daemon(
         Flint::boot,
         || "flint".to_string(),
         Flint::update,
@@ -229,6 +233,8 @@ struct Flint {
 
     /// The launcher surface, when shown.
     window: Option<window::Id>,
+    /// The blur region the compositor was last given.
+    blur: BlurOption,
     /// The region selector and its surface, while an area is being picked.
     selector: Option<(window::Id, Selector)>,
     /// Windows as of the moment the launcher was shown.
@@ -284,6 +290,7 @@ impl Flint {
             action_query: String::new(),
             action_selected: 0,
             list_open: false,
+            blur: BlurOption::None,
             just_emptied: false,
             rows: Vec::new(),
             selected: 0,
@@ -353,6 +360,19 @@ impl Flint {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        let Some(id) = self.window else {
+            return task;
+        };
+        let option = self.blur_option();
+        if option == self.blur {
+            return task;
+        }
+        self.blur = option.clone();
+        Task::batch([task, Task::done(Message::BlurOptionChange { id, option })])
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Ipc(ipc::Event::Dmenu(session)) => {
                 if self.selector.is_some() {
@@ -644,16 +664,24 @@ impl Flint {
         }
         self.refresh();
 
+        let (width, height) = self.surface_size();
+        self.blur = self.blur_option();
         let (id, open) = Message::layershell_open(NewLayerShellSettings {
-            size: Some(self.surface_size()),
+            size: LayerSize::px(width, height),
             layer: Layer::Overlay,
             anchor: Anchor::Top,
             exclusive_zone: Some(-1),
-            margin: Some((TOP_OFFSET - SHADOW_MARGIN as i32, 0, 0, 0)),
+            margin: Some(Margin {
+                top: TOP_OFFSET - SHADOW_MARGIN as i32,
+                right: 0,
+                bottom: 0,
+                left: 0,
+            }),
             keyboard_interactivity: KeyboardInteractivity::Exclusive,
             output_option: OutputOption::Active,
             events_transparent: false,
             namespace: Some("flint".into()),
+            blur_option: self.blur.clone(),
         });
         self.window = Some(id);
         self.sync_preview();
@@ -753,7 +781,7 @@ impl Flint {
     /// Opens the region selector over the output the capture came from.
     fn select_region(&mut self, output: String, shot: Arc<Shot>) -> Task<Message> {
         let (id, open) = Message::layershell_open(NewLayerShellSettings {
-            size: None,
+            size: LayerSize::FILL,
             layer: Layer::Overlay,
             anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
             exclusive_zone: Some(-1),
@@ -766,6 +794,7 @@ impl Flint {
             },
             events_transparent: false,
             namespace: Some("flint-selector".into()),
+            blur_option: BlurOption::None,
         });
         self.selector = Some((id, Selector::new(shot)));
         open
@@ -1054,6 +1083,64 @@ impl Flint {
         )
     }
 
+    fn card_size(&self) -> (f32, f32) {
+        let hints = if self.config.key_hints {
+            HINTS_HEIGHT
+        } else {
+            0.0
+        };
+        (
+            // Never wider than the surface leaves room for.
+            (2.0 * TILE_WIDTH + TILE_GAP + 2.0 * CARD_PADDING).min(self.config.width),
+            TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
+        )
+    }
+
+    /// Height of the list panel, which follows what it lists.
+    fn list_height(&self) -> f32 {
+        let visible = self.config.max_results.max(1);
+        let content = if self.pane == Pane::Action {
+            match self.actions().len() {
+                0 => EMPTY_HEIGHT,
+                count => count.min(visible) as f32 * ROW_HEIGHT,
+            }
+        } else if self.rows.is_empty() {
+            EMPTY_HEIGHT
+        } else if self.layout() == Layout::Grid {
+            let metrics = grid_metrics(self.config.width, self.config.max_results);
+            let rows = self
+                .rows
+                .len()
+                .div_ceil(metrics.columns)
+                .saturating_sub(self.scroll)
+                .clamp(1, metrics.visible_rows) as f32;
+            rows * metrics.cell_size + (rows - 1.0) * GRID_GAP
+        } else {
+            self.rows.len().min(visible) as f32 * ROW_HEIGHT
+        };
+        content + 2.0 * LIST_PADDING
+    }
+
+    /// The area behind the panels, for compositors that blur on request.
+    fn blur_option(&self) -> BlurOption {
+        if !self.config.blur {
+            return BlurOption::None;
+        }
+        let (width, height) = self.card_size();
+        let surface_width = self.config.width + 2.0 * SHADOW_MARGIN;
+        let mut regions =
+            rounded_regions((surface_width - width) / 2.0, SHADOW_MARGIN, width, height);
+        if self.list_open {
+            regions.extend(rounded_regions(
+                SHADOW_MARGIN,
+                SHADOW_MARGIN + height + LIST_GAP,
+                self.config.width,
+                self.list_height(),
+            ));
+        }
+        BlurOption::Region(regions)
+    }
+
     fn view(&self, window: window::Id) -> Element<'_, Message> {
         if let Some((id, selector)) = &self.selector
             && *id == window
@@ -1142,10 +1229,13 @@ impl Flint {
                     .center_x(Length::Fill),
             );
         }
+        let (card_width, card_height) = self.card_size();
         let mut content = column![
             container(tiles)
                 .padding(CARD_PADDING)
-                .width(Length::Shrink)
+                .width(card_width)
+                .height(card_height)
+                .clip(true)
                 .style(move |_| panel_style(p)),
         ]
         .spacing(LIST_GAP)
@@ -1161,6 +1251,7 @@ impl Flint {
                 container(list)
                     .padding(LIST_PADDING)
                     .width(self.config.width)
+                    .height(self.list_height())
                     .clip(true)
                     .style(move |_| panel_style(p)),
             );
@@ -1642,10 +1733,38 @@ where
     })
 }
 
+/// A rounded rectangle as strips, since a blur region is made of rectangles.
+fn rounded_regions(x: f32, y: f32, width: f32, height: f32) -> Vec<BlurRegion> {
+    let (x, y) = (x.round() as i32, y.round() as i32);
+    let (width, height) = (width.round() as i32, height.round() as i32);
+    let radius = (PANEL_RADIUS as i32).min(width / 2).min(height / 2);
+    let mut regions = Vec::with_capacity(2 * radius as usize + 1);
+    for line in 0..radius {
+        let rise = radius as f32 - line as f32 - 0.5;
+        let inset =
+            (radius as f32 - ((radius * radius) as f32 - rise * rise).sqrt()).round() as i32;
+        for y in [y + line, y + height - 1 - line] {
+            regions.push(BlurRegion {
+                x: x + inset,
+                y,
+                width: width - 2 * inset,
+                height: 1,
+            });
+        }
+    }
+    regions.push(BlurRegion {
+        x,
+        y: y + radius,
+        width,
+        height: height - 2 * radius,
+    });
+    regions
+}
+
 fn panel_style(p: Palette) -> container::Style {
     container::Style {
         background: Some(Background::Color(p.panel)),
-        border: border::rounded(14).color(p.border).width(1),
+        border: border::rounded(PANEL_RADIUS).color(p.border).width(1),
         shadow: Shadow {
             color: p.shadow,
             offset: Vector::new(0.0, 8.0),
