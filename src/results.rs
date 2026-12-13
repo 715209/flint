@@ -52,12 +52,14 @@ pub fn rank(query: &str, index: &AppIndex, windows: &[WindowInfo], history: &His
         let mut matcher = Matcher::new(query);
         for (i, app) in index.apps.iter().enumerate() {
             let name = matcher.score(&app.name);
-            // Secondary fields count for less than the name and never highlight.
+            // Secondary fields count for less than the name, never highlight, and only
+            // match on word starts: fuzzy hits in a long comment are noise.
             let secondary = app
                 .generic_name
                 .iter()
                 .chain(app.keywords.iter())
                 .chain(app.comment.iter())
+                .filter(|s| words_start_with(s, query))
                 .filter_map(|s| matcher.score(s))
                 .map(|m| m.score)
                 .max();
@@ -109,6 +111,16 @@ pub fn rank(query: &str, index: &AppIndex, windows: &[WindowInfo], history: &His
     scored.into_iter().map(|(_, row)| row).collect()
 }
 
+/// Whether every word of `query` starts some word of `text`, ignoring case.
+fn words_start_with(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|q| {
+        let q = q.to_lowercase();
+        text.split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.starts_with(&q))
+    })
+}
+
 fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
     let app = &index.apps[i];
     Row {
@@ -121,5 +133,18 @@ fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
             .or_else(|| app.comment.clone())
             .unwrap_or_default(),
         icon: app.icon.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::words_start_with;
+
+    #[test]
+    fn secondary_fields_match_on_word_starts_only() {
+        assert!(words_start_with("Web Browser", "bro"));
+        assert!(words_start_with("Streaming/Recording Software", "rec soft"));
+        assert!(!words_start_with("Remote Desktop", "tmux"));
+        assert!(!words_start_with("Logitech Unifying Receiver", "fire"));
     }
 }
