@@ -231,6 +231,7 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
         joins.push(thread::spawn(move || {
             let mut chunk = UPLOAD_CHUNK_MIN;
             let mut sent = 0u64;
+            let mut transfer = Duration::ZERO;
             loop {
                 let elapsed = start.elapsed();
                 if cancelled(&stop) || elapsed >= UPLOAD_WINDOW {
@@ -238,8 +239,10 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
                 }
                 // Size the next chunk to what this connection can still finish inside
                 // the window, so the result is not held up by a late full-size POST.
+                // The rate comes from time inside completed POSTs alone, so connection
+                // setup does not end the transfer early.
                 if sent > 0 {
-                    let rate = sent as f64 / elapsed.as_secs_f64();
+                    let rate = sent as f64 / transfer.as_secs_f64();
                     let left = (UPLOAD_WINDOW - elapsed).as_secs_f64();
                     chunk = chunk.min((rate * left) as usize);
                     if chunk < UPLOAD_CHUNK_MIN {
@@ -247,11 +250,13 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
                     }
                 }
                 let payload = vec![0u8; chunk];
+                let post = Instant::now();
                 match TRANSFERS
                     .post(format!("{ENDPOINT}/__up"))
                     .send(&payload[..])
                 {
                     Ok(_) => {
+                        transfer += post.elapsed();
                         sent += payload.len() as u64;
                         moved.fetch_add(payload.len() as u64, Ordering::Relaxed);
                         chunk = (chunk * 2).min(UPLOAD_CHUNK_MAX);
