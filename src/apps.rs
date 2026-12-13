@@ -43,6 +43,8 @@ pub struct App {
     pub comment: Option<String>,
     pub keywords: Vec<String>,
     pub wm_class: Option<String>,
+    /// Working directory from the entry's `Path` key.
+    pub path: Option<PathBuf>,
     /// Decoded RGBA icon, `ICON_PX` square, ready to draw without I/O.
     pub icon: Option<image::Handle>,
     /// Command line with desktop-entry field codes already removed.
@@ -107,7 +109,7 @@ pub fn launch(app: &App, config: &Config) -> io::Result<()> {
         })?;
     }
     argv.extend(app.exec.iter().cloned());
-    spawn_detached(&argv)
+    spawn_detached(&argv, app.path.as_deref())
 }
 
 /// The command prefix that runs a program in a terminal: the configured one, else
@@ -147,15 +149,16 @@ fn terminal_command(
 
 /// Spawns `argv` in its own session with null stdio, reparented to init so it is neither
 /// killed with flint nor left behind as a zombie.
-fn spawn_detached(argv: &[String]) -> io::Result<()> {
+fn spawn_detached(argv: &[String], dir: Option<&Path>) -> io::Result<()> {
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(home) = dirs::home_dir().filter(|h| h.is_dir()) {
-        command.current_dir(home);
+    let dir = dir.map(Path::to_owned).filter(|d| d.is_dir());
+    if let Some(dir) = dir.or_else(|| dirs::home_dir().filter(|h| h.is_dir())) {
+        command.current_dir(dir);
     }
     // SAFETY: the closure only calls async-signal-safe functions (setsid, fork, _exit).
     unsafe {
@@ -446,15 +449,20 @@ fn parse_entry(id: &str, path: &Path, text: &str, env: &Env) -> Option<Entry> {
     {
         return None;
     }
-    let on_desktop = |list: Vec<String>| {
-        list.iter()
-            .any(|d| env.desktops.iter().any(|c| c.eq_ignore_ascii_case(d)))
-    };
-    if group
-        .list("OnlyShowIn")
-        .is_some_and(|list| !on_desktop(list))
-        || group.list("NotShowIn").is_some_and(on_desktop)
-    {
+    // The first current desktop named in either list decides.
+    let only = group.list("OnlyShowIn");
+    let not = group.list("NotShowIn").unwrap_or_default();
+    let named = |list: &[String], d: &str| list.iter().any(|l| l.eq_ignore_ascii_case(d));
+    let verdict = env.desktops.iter().find_map(|d| {
+        if only.as_deref().is_some_and(|only| named(only, d)) {
+            Some(true)
+        } else if named(&not, d) {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    if !verdict.unwrap_or(only.is_none()) {
         return None;
     }
     if let Some(try_exec) = group.string("TryExec") {
@@ -473,6 +481,10 @@ fn parse_entry(id: &str, path: &Path, text: &str, env: &Env) -> Option<Entry> {
                 .map(split_list)
                 .unwrap_or_default(),
             wm_class: group.string("StartupWMClass"),
+            path: group
+                .string("Path")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
             icon: None,
             exec,
             terminal: group.bool("Terminal"),
@@ -968,6 +980,7 @@ mod tests {
             comment: None,
             keywords: Vec::new(),
             wm_class: wm_class.map(Into::into),
+            path: None,
             icon: None,
             exec: Vec::new(),
             terminal: false,
@@ -1095,6 +1108,7 @@ mod tests {
             comment: None,
             keywords: Vec::new(),
             wm_class: None,
+            path: None,
             icon: None,
             exec: vec![
                 "/bin/sh".into(),
