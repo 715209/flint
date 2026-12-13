@@ -1,0 +1,125 @@
+//! Turns a query into the ranked list of rows the launcher shows.
+
+use crate::apps::AppIndex;
+use crate::compositor::WindowInfo;
+use crate::history::History;
+use crate::search::Matcher;
+use iced::widget::image;
+
+/// Upper bound on ranked results kept per query; the list scrolls within these.
+const MAX_RESULTS: usize = 50;
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// Index into [`AppIndex::apps`].
+    App(usize),
+    Window(u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub target: Target,
+    pub title: String,
+    /// Char indices of `title` to highlight, ascending.
+    pub highlight: Vec<u32>,
+    pub detail: String,
+    pub icon: Option<image::Handle>,
+}
+
+impl Row {
+    pub fn kind(&self) -> &'static str {
+        match self.target {
+            Target::App(_) => "Application",
+            Target::Window(_) => "Window",
+        }
+    }
+}
+
+pub fn rank(query: &str, index: &AppIndex, windows: &[WindowInfo], history: &History) -> Vec<Row> {
+    let query = query.trim();
+    let mut scored: Vec<(f32, Row)> = Vec::new();
+
+    if query.is_empty() {
+        // Most used apps first; open windows are only shown once the user types.
+        for (i, app) in index.apps.iter().enumerate() {
+            scored.push((history.frecency(&app.id), app_row(i, index, Vec::new())));
+        }
+        scored.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+        });
+    } else {
+        let mut matcher = Matcher::new(query);
+        for (i, app) in index.apps.iter().enumerate() {
+            let name = matcher.score(&app.name);
+            // Secondary fields count for less than the name and never highlight.
+            let secondary = app
+                .generic_name
+                .iter()
+                .chain(app.keywords.iter())
+                .chain(app.comment.iter())
+                .filter_map(|s| matcher.score(s))
+                .map(|m| m.score)
+                .max();
+            let (score, highlight) = match (name, secondary) {
+                (Some(n), s) if n.score as f32 >= s.unwrap_or(0) as f32 * 0.6 => {
+                    (n.score as f32, n.indices)
+                }
+                (_, Some(s)) => (s as f32 * 0.6, Vec::new()),
+                (Some(n), None) => (n.score as f32, n.indices),
+                (None, None) => continue,
+            };
+            let boost = 1.0 + history.frecency(&app.id).min(10.0) * 0.05;
+            scored.push((score * boost, app_row(i, index, highlight)));
+        }
+        for window in windows {
+            let app_name = index.by_app_id(&window.app_id).map(|a| a.name.as_str());
+            let title = matcher.score(&window.title);
+            let by_app = app_name
+                .into_iter()
+                .chain(Some(window.app_id.as_str()))
+                .filter_map(|s| matcher.score(s))
+                .map(|m| m.score)
+                .max();
+            let (score, highlight) = match (title, by_app) {
+                (Some(t), a) if t.score >= a.unwrap_or(0) => (t.score as f32, t.indices),
+                (_, Some(a)) => (a as f32, Vec::new()),
+                _ => continue,
+            };
+            scored.push((
+                // Slightly below an equally matching app, so the app row stays on top.
+                score * 0.95,
+                Row {
+                    target: Target::Window(window.id),
+                    title: if window.title.is_empty() {
+                        app_name.unwrap_or(&window.app_id).to_string()
+                    } else {
+                        window.title.clone()
+                    },
+                    highlight,
+                    detail: window.workspace.clone(),
+                    icon: index.by_app_id(&window.app_id).and_then(|a| a.icon.clone()),
+                },
+            ));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+
+    scored.truncate(MAX_RESULTS);
+    scored.into_iter().map(|(_, row)| row).collect()
+}
+
+fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
+    let app = &index.apps[i];
+    Row {
+        target: Target::App(i),
+        title: app.name.clone(),
+        highlight,
+        detail: app
+            .generic_name
+            .clone()
+            .or_else(|| app.comment.clone())
+            .unwrap_or_default(),
+        icon: app.icon.clone(),
+    }
+}
