@@ -208,6 +208,9 @@ pub struct Done {
     /// The text for the `"query"` effect.
     #[serde(default)]
     pub query: Option<String>,
+    /// The application whose window the `"focus"` effect brings forward.
+    #[serde(default)]
+    pub app: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -678,6 +681,10 @@ fn handle_line(
             };
             clipboard::copy_text(copy.text, copy.sensitive);
         }
+        "type" => match message.get("text").and_then(Value::as_str) {
+            Some(text) => crate::typing::type_text(text.to_owned()),
+            None => eprintln!("flint: malformed type message from extension {name}"),
+        },
         _ => {}
     }
 }

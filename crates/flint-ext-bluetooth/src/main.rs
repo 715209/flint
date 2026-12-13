@@ -10,6 +10,8 @@ use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 const POWER: &str = "power";
 const TOGGLE: &str = "toggle";
 const FORGET: &str = "forget";
+const SCAN: &str = "scan";
+const SCAN_TIME: Duration = Duration::from_secs(30);
 /// Between the action and the device in the key of a row inside a device.
 const CHILD: char = '@';
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -20,6 +22,7 @@ const FORGET_WINDOW: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 struct Device {
     title: String,
+    paired: bool,
     connected: bool,
     icon: &'static str,
     battery: Option<u8>,
@@ -29,6 +32,8 @@ struct Device {
 struct Snapshot {
     adapter: Option<String>,
     powered: bool,
+    /// The adapter is looking for new devices.
+    scanning: bool,
     devices: HashMap<String, Device>,
 }
 
@@ -39,6 +44,8 @@ struct Operation {
     target: bool,
     power_on_first: bool,
     forget: bool,
+    /// Pair and trust the device before connecting.
+    pair: bool,
 }
 
 impl Operation {
@@ -62,6 +69,9 @@ impl Operation {
         if self.power_on_first {
             bus.set_power(&self.adapter, true)?;
         }
+        if self.pair {
+            bus.pair(&self.key)?;
+        }
         bus.set_connected(&self.key, self.target)
     }
 }
@@ -71,6 +81,7 @@ trait Commands {
 
     fn set_power(&self, adapter: &str, powered: bool) -> Result<(), Self::Error>;
     fn set_connected(&self, device: &str, connected: bool) -> Result<(), Self::Error>;
+    fn pair(&self, device: &str) -> Result<(), Self::Error>;
     fn remove_device(&self, adapter: &str, device: &str) -> Result<(), Self::Error>;
 }
 
@@ -118,6 +129,11 @@ impl State {
             target,
             power_on_first: key != POWER && target && !self.snapshot.powered,
             forget: false,
+            pair: self
+                .snapshot
+                .devices
+                .get(key)
+                .is_some_and(|device| !device.paired),
         };
         self.failed.remove(key);
         self.pending = Some(action.clone());
@@ -148,6 +164,7 @@ impl State {
                     target: false,
                     power_on_first: false,
                     forget: true,
+                    pair: false,
                 };
                 self.pending = Some(action.clone());
                 Forget::Run(action)
@@ -201,16 +218,34 @@ impl State {
         let mut rows = Vec::new();
         if mode && self.snapshot.adapter.is_some() {
             let on = self.snapshot.powered;
-            rows.push(
-                Item::new(POWER, "Bluetooth")
-                    .detail(if on { "On" } else { "Off" })
-                    .add_action(Action::new(TOGGLE, if on { "Turn off" } else { "Turn on" }))
-                    .icon("bluetooth"),
-            );
+            let scanning = on && self.snapshot.scanning;
+            let mut power = Item::new(POWER, "Bluetooth")
+                .detail(match (on, scanning) {
+                    (true, true) => "On · Looking for new devices…",
+                    (true, false) => "On",
+                    (false, _) => "Off",
+                })
+                .add_action(Action::new(TOGGLE, if on { "Turn off" } else { "Turn on" }))
+                .icon("bluetooth");
+            if !scanning {
+                power = power.add_action(Action::new(SCAN, "Scan for New Devices"));
+            }
+            rows.push(power);
         }
-        let mut devices: Vec<_> = self.snapshot.devices.iter().collect();
+        // Devices that were only found show in the Bluetooth mode, below the known ones.
+        let mut devices: Vec<_> = self
+            .snapshot
+            .devices
+            .iter()
+            .filter(|(_, device)| mode || device.paired)
+            .collect();
         devices.sort_by_cached_key(|(path, device)| {
-            (!device.connected, device.title.to_lowercase(), *path)
+            (
+                !device.connected,
+                !device.paired,
+                device.title.to_lowercase(),
+                *path,
+            )
         });
         rows.extend(
             devices
@@ -233,6 +268,7 @@ impl State {
                 .is_some_and(|(armed, _)| armed == path);
         let detail = match pending {
             Some(action) if action.forget => "Forgetting…".into(),
+            Some(action) if action.pair => "Pairing…".into(),
             Some(action) if action.target => "Connecting…".into(),
             Some(_) => "Disconnecting…".into(),
             None if armed => "Choose Forget again to remove this device".into(),
@@ -240,9 +276,17 @@ impl State {
                 || "Connected".into(),
                 |battery| format!("Connected · {battery}%"),
             ),
+            None if self.failed.contains(path) && !device.paired => "Failed to pair".into(),
             None if self.failed.contains(path) => "Failed to connect".into(),
+            None if !device.paired => "New device".into(),
             None => "Not connected".into(),
         };
+        if !device.paired {
+            return Item::new(path, &device.title)
+                .detail(&detail)
+                .add_action(Action::new(TOGGLE, "Pair"))
+                .icon(device.icon);
+        }
         let disconnect = pending.map_or(device.connected, |action| !action.target);
         let toggle = if disconnect { "Disconnect" } else { "Connect" };
         let forget = if armed {
@@ -349,6 +393,18 @@ impl Extension for Bluetooth {
         let mut state = self.shared.state.lock().unwrap();
         let operation = match action {
             TOGGLE => state.begin(key),
+            SCAN => {
+                if let (false, Some(adapter)) =
+                    (state.snapshot.scanning, state.snapshot.adapter.clone())
+                {
+                    thread::spawn(move || {
+                        if let Err(error) = bluez::scan(&adapter, SCAN_TIME) {
+                            eprintln!("flint-ext-bluetooth: scan failed: {error}");
+                        }
+                    });
+                }
+                return Effect::Stay;
+            }
             FORGET if key != POWER => match state.forget(key, Instant::now()) {
                 Forget::Run(operation) => Some(operation),
                 Forget::Armed => {
@@ -392,6 +448,7 @@ mod tests {
         Power(String, bool),
         Connect(String, bool),
         Remove(String, String),
+        Pair(String),
     }
 
     #[derive(Default)]
@@ -417,6 +474,11 @@ mod tests {
             if self.fail_connect {
                 return Err("timed out");
             }
+            Ok(())
+        }
+
+        fn pair(&self, device: &str) -> Result<(), Self::Error> {
+            self.calls.borrow_mut().push(Call::Pair(device.into()));
             Ok(())
         }
 
@@ -457,7 +519,11 @@ mod tests {
         assert_eq!(
             summary,
             [
-                (POWER, "On", vec![(TOGGLE, "Turn off")]),
+                (
+                    POWER,
+                    "On",
+                    vec![(TOGGLE, "Turn off"), (SCAN, "Scan for New Devices")]
+                ),
                 (MAX, "Connected · 80%", vec![(TOGGLE, "Disconnect"), forget]),
                 (MOUSE, "Connected", vec![(TOGGLE, "Disconnect"), forget]),
                 (PRO, "Not connected", vec![(TOGGLE, "Connect"), forget]),
@@ -472,6 +538,49 @@ mod tests {
         let search = state.rows("airpods", false);
         assert_eq!(search, rows[1..]);
         assert!(search.iter().all(|r| r.score.is_none()));
+    }
+
+    #[test]
+    fn found_devices_show_in_the_mode_and_pair_before_connecting() {
+        const NEW: &str = "/org/bluez/hci0/dev_02_00_00_00_00_09";
+        let mut snapshot = fixture(true);
+        snapshot.scanning = true;
+        snapshot.devices.insert(
+            NEW.into(),
+            Device {
+                title: "Buds".into(),
+                paired: false,
+                connected: false,
+                icon: "bluetooth",
+                battery: None,
+            },
+        );
+        let mut state = State::default();
+        state.replace(snapshot);
+
+        let power = row(&state, POWER);
+        assert_eq!(power.detail, "On · Looking for new devices…");
+        assert_eq!(labels(&power), [(TOGGLE, "Turn off")]);
+        let rows = state.rows("", true);
+        let found = rows.last().unwrap();
+        assert_eq!(
+            (found.key.as_str(), found.detail.as_str()),
+            (NEW, "New device")
+        );
+        assert_eq!(labels(found), [(TOGGLE, "Pair")]);
+        assert!(found.children.is_empty());
+        assert!(state.rows("buds", false).iter().all(|row| row.key != NEW));
+
+        let operation = state.begin(NEW).unwrap();
+        assert_eq!(row(&state, NEW).detail, "Pairing…");
+        let bus = FakeBus::default();
+        operation.execute(&bus).unwrap();
+        assert_eq!(
+            bus.calls.into_inner(),
+            [Call::Pair(NEW.into()), Call::Connect(NEW.into(), true)]
+        );
+        state.finish(operation);
+        assert_eq!(row(&state, NEW).detail, "Failed to pair");
     }
 
     #[test]
@@ -520,7 +629,7 @@ mod tests {
     fn connect_powers_on_first_and_waits_for_live_state() {
         let mut state = State::default();
         state.replace(fixture(false));
-        assert_eq!(labels(&row(&state, POWER)), [(TOGGLE, "Turn on")]);
+        assert_eq!(labels(&row(&state, POWER))[0], (TOGGLE, "Turn on"));
         let action = state.begin(PRO).unwrap();
         let bus = FakeBus::default();
         assert_eq!(row(&state, PRO).detail, "Connecting…");

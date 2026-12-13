@@ -34,6 +34,8 @@ use super::{Action, Context, Effect, Icon, Item, Layout, Mode, Notify, Provider,
 
 const PASSWORD_MANAGER_HINT: &str = "x-kde-passwordManagerHint";
 const MIME_PNG: &str = "image/png";
+const PASTE: &str = "paste";
+const PIN: &str = "pin";
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
@@ -81,6 +83,9 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageMeta>,
     pub timestamp: u64,
+    /// Listed first and kept when the history is full.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 impl Entry {
@@ -166,6 +171,7 @@ impl Store {
                     text: Some(text),
                     image: None,
                     timestamp: now,
+                    pinned: false,
                 },
             );
         }
@@ -216,6 +222,7 @@ impl Store {
                         height,
                     }),
                     timestamp: now,
+                    pinned: false,
                 },
             );
         }
@@ -243,7 +250,18 @@ impl Store {
         if self.entries.len() <= max_entries {
             return Vec::new();
         }
-        let evicted = self.entries.split_off(max_entries);
+        // The oldest go first; pinned entries stay.
+        let mut over = self.entries.len() - max_entries;
+        let mut evicted = Vec::new();
+        for at in (0..self.entries.len()).rev() {
+            if over == 0 {
+                break;
+            }
+            if !self.entries[at].pinned {
+                evicted.push(self.entries.remove(at));
+                over -= 1;
+            }
+        }
         let mut files = Vec::new();
         for entry in evicted {
             self.icons.remove(&entry.id);
@@ -253,6 +271,13 @@ impl Store {
             }
         }
         files
+    }
+
+    /// Pins the entry, or unpins it when it was; `None` when there is no such entry.
+    fn toggle_pin(&mut self, id: u64) -> Option<bool> {
+        let entry = self.entries.iter_mut().find(|entry| entry.id == id)?;
+        entry.pinned = !entry.pinned;
+        Some(entry.pinned)
     }
 
     fn remove(&mut self, id: u64) -> Option<Vec<String>> {
@@ -431,9 +456,12 @@ impl Provider for ClipboardHistory {
         let query = query.trim();
         let mut matcher = (!query.is_empty()).then(|| Matcher::new(query));
 
-        store
-            .entries
-            .iter()
+        // Pinned entries first, each group newest first.
+        let (pinned, rest): (Vec<&Entry>, Vec<&Entry>) =
+            store.entries.iter().partition(|entry| entry.pinned);
+        pinned
+            .into_iter()
+            .chain(rest)
             .filter_map(|entry| {
                 let prefix = store.search_prefixes.get(&entry.id).map(String::as_str);
                 let title = match entry.kind {
@@ -462,7 +490,8 @@ impl Provider for ClipboardHistory {
                     .cloned()
                     .map_or(Icon::None, Icon::Image);
                 let detail = format!(
-                    "{} · {}",
+                    "{}{} · {}",
+                    if entry.pinned { "Pinned · " } else { "" },
                     entry.kind.label(),
                     format_relative_time(now, entry.timestamp)
                 );
@@ -474,6 +503,8 @@ impl Provider for ClipboardHistory {
                     kind: "",
                     actions: vec![
                         Action::new("copy", "Copy"),
+                        Action::new(PASTE, "Paste into Window"),
+                        Action::new(PIN, if entry.pinned { "Unpin" } else { "Pin" }),
                         Action::new("delete", "Delete").shortcut(Shortcut::Delete),
                     ],
                     enter: false,
@@ -496,6 +527,11 @@ impl Provider for ClipboardHistory {
         let Ok(id) = key.parse::<u64>() else {
             return Effect::Hide;
         };
+        if action == PIN {
+            self.toggle_pin(id);
+            return Effect::Stay;
+        }
+        let paste = action == PASTE;
         let (entry, dir) = {
             let store = self.store.lock().expect("clipboard store lock poisoned");
             (
@@ -511,14 +547,23 @@ impl Provider for ClipboardHistory {
                 if let (Some(dir), Some(meta)) = (dir, entry.image) {
                     let path = dir.join(meta.file);
                     std::thread::spawn(move || match fs::read(&path) {
-                        Ok(png) => crate::clipboard::copy(png, MIME_PNG, false),
+                        Ok(png) => {
+                            crate::clipboard::copy(png, MIME_PNG, false);
+                            if paste {
+                                crate::typing::paste();
+                            }
+                        }
                         Err(e) => eprintln!("flint: cannot read clipboard image: {e}"),
                     });
                 }
             }
             EntryKind::Text | EntryKind::Link | EntryKind::Color => {
-                if let Some(text) = entry.text {
-                    crate::clipboard::copy_text(text, false);
+                // Text is typed rather than pasted: terminals and editors disagree on the
+                // paste key.
+                match entry.text {
+                    Some(text) if paste => crate::typing::type_text(text),
+                    Some(text) => crate::clipboard::copy_text(text, false),
+                    None => {}
                 }
             }
         }
@@ -527,6 +572,20 @@ impl Provider for ClipboardHistory {
 }
 
 impl ClipboardHistory {
+    fn toggle_pin(&mut self, id: u64) {
+        let toggled = self
+            .store
+            .lock()
+            .expect("clipboard store lock poisoned")
+            .toggle_pin(id);
+        if toggled.is_some() {
+            let store = Arc::clone(&self.store);
+            std::thread::spawn(move || {
+                store.lock().expect("clipboard store lock poisoned").save();
+            });
+        }
+    }
+
     fn remove(&mut self, key: &str) -> bool {
         let Ok(id) = key.parse::<u64>() else {
             return false;
@@ -1261,6 +1320,41 @@ mod tests {
         assert_eq!(store.entries.len(), 4);
         assert_eq!(store.entries[0].id, img_id);
         assert_eq!(store.entries[0].timestamp, 600);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pinned_entries_outlive_a_full_history() {
+        let dir = temp_dir("pinned");
+        let mut store = Store::load(Some(dir.clone()));
+        assert!(store.record_text("keep".into(), 2, 100));
+        let keep = store.entries[0].id;
+        assert_eq!(store.toggle_pin(keep), Some(true));
+        assert_eq!(store.toggle_pin(keep + 100), None);
+
+        for (at, text) in ["one", "two", "three"].into_iter().enumerate() {
+            assert!(store.record_text(text.into(), 2, 200 + at as u64));
+        }
+        let texts = |store: &Store| -> Vec<String> {
+            store
+                .entries
+                .iter()
+                .filter_map(|e| e.text.clone())
+                .collect()
+        };
+        assert_eq!(texts(&store), ["three", "keep"]);
+
+        // The pin survives a reload, and copying the text again keeps it.
+        let mut store = Store::load(Some(dir.clone()));
+        assert!(store.entries.iter().any(|e| e.id == keep && e.pinned));
+        assert!(store.record_text("keep".into(), 2, 300));
+        assert!(store.entries[0].pinned);
+
+        assert_eq!(store.toggle_pin(keep), Some(false));
+        assert!(store.record_text("four".into(), 2, 400));
+        assert!(store.record_text("five".into(), 2, 500));
+        assert_eq!(texts(&store), ["five", "four"]);
 
         fs::remove_dir_all(dir).unwrap();
     }

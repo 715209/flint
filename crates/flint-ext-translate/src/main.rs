@@ -15,6 +15,7 @@ const RESULT_KEY: &str = "translation:";
 const WEB_PAGE: &str = "https://translate.google.com/";
 const COPY: &str = "copy";
 const OPEN: &str = "open";
+const SWAP: &str = "swap";
 const INVALID_RESPONSE: &str = "Unexpected response from Google Translate";
 
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
@@ -40,7 +41,13 @@ fn valid_language(code: &str) -> bool {
 }
 
 fn parse_query(query: &str, mode: bool, default_target: &str) -> Option<Query> {
-    let (text, target) = if mode {
+    let prefixed = query
+        .strip_prefix("tr:")
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|(target, _)| valid_language(target));
+    let (text, target) = if let (true, Some((target, text))) = (mode, prefixed) {
+        (text, target)
+    } else if mode {
         (query, default_target)
     } else if let Some(text) = query.strip_prefix("tr ") {
         (text, default_target)
@@ -158,8 +165,8 @@ fn web_url(text: &str, target: &str) -> String {
 
 #[derive(Default)]
 struct State {
-    /// The query, its row, and the language it was translated to.
-    cache: VecDeque<(Query, Item, String)>,
+    /// The query, its row, the language it was translated to and the one it was in.
+    cache: VecDeque<(Query, Item, String, String)>,
     active: Option<Query>,
     generation: u64,
     cancel: Option<Sender<()>>,
@@ -190,7 +197,7 @@ impl State {
             self.cancel();
             self.active = Some(query.clone());
             self.result = None;
-            if let Some(index) = self.cache.iter().position(|(key, _, _)| key == &query) {
+            if let Some(index) = self.cache.iter().position(|(key, ..)| key == &query) {
                 let entry = self.cache.remove(index).expect("cache entry exists");
                 self.previous = Some(entry.1.clone());
                 self.result = Some(entry.1.clone());
@@ -219,8 +226,19 @@ impl State {
         self.cache
             .iter()
             .rev()
-            .find(|(_, item, _)| item.key == key)
-            .map(|(query, _, target)| web_url(&query.text, target))
+            .find(|(_, item, ..)| item.key == key)
+            .map(|(query, _, target, _)| web_url(&query.text, target))
+    }
+
+    /// The query that translates the row with this key back to the language it came from.
+    fn swapped(&self, key: &str) -> Option<String> {
+        let translated = key.strip_prefix(RESULT_KEY)?;
+        self.cache
+            .iter()
+            .rev()
+            .find(|(_, item, ..)| item.key == key)
+            .filter(|(.., source)| valid_language(source))
+            .map(|(.., source)| format!("tr:{source} {translated}"))
     }
 }
 
@@ -262,8 +280,9 @@ impl Job {
             let item = row(format!("{RESULT_KEY}{translated}"), translated)
                 .detail(detail)
                 .add_action(Action::new(COPY, "Copy"))
+                .add_action(Action::new(SWAP, "Swap Languages"))
                 .add_action(Action::new(OPEN, "Open in Google Translate"));
-            (item, target.to_owned())
+            (item, target.to_owned(), source)
         });
 
         {
@@ -273,9 +292,11 @@ impl Job {
             }
             state.cancel = None;
             state.result = Some(match result {
-                Ok((item, target)) => {
+                Ok((item, target, source)) => {
                     state.previous = Some(item.clone());
-                    state.cache.push_back((self.query, item.clone(), target));
+                    state
+                        .cache
+                        .push_back((self.query, item.clone(), target, source));
                     if state.cache.len() > CACHE_SIZE {
                         state.cache.pop_front();
                     }
@@ -378,6 +399,12 @@ impl Extension for Translate {
                     handle.copy(text, false);
                 }
             }
+            SWAP => {
+                return match self.state.lock().unwrap().swapped(key) {
+                    Some(query) => Effect::Query(query),
+                    None => Effect::Stay,
+                };
+            }
             OPEN => {
                 let Some(url) = self.state.lock().unwrap().web_url(key) else {
                     return Effect::Stay;
@@ -444,7 +471,8 @@ mod tests {
             assert!(parse_query(input, false, "en").is_none(), "{input}");
         }
         assert!(parse_query("good morning", true, "nl") == query("good morning", "nl"));
-        assert!(parse_query("tr:de hallo", true, "nl") == query("tr:de hallo", "nl"));
+        assert!(parse_query("tr:de hallo", true, "nl") == query("hallo", "de"));
+        assert!(parse_query("tr:! hallo", true, "nl") == query("tr:! hallo", "nl"));
         assert!(parse_query("  ", true, "en").is_none());
     }
 
@@ -585,10 +613,16 @@ mod tests {
             item.actions,
             [
                 Action::new("copy", "Copy"),
+                Action::new("swap", "Swap Languages"),
                 Action::new("open", "Open in Google Translate"),
             ]
         );
         assert!(item.action.is_none());
+        assert_eq!(
+            state.swapped(&item.key).as_deref(),
+            Some("tr:de Matin et soir")
+        );
+        assert_eq!(state.swapped("translation:unknown"), None);
         assert_eq!(
             state.web_url(&item.key).as_deref(),
             Some(

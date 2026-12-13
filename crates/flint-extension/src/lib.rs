@@ -172,6 +172,9 @@ pub enum Effect {
     Enter,
     /// Replaces what is typed in the launcher and keeps it open.
     Query(String),
+    /// Closes the launcher and focuses a window of the application with this name (its
+    /// app id, or part of it).
+    Focus(String),
 }
 
 #[derive(Clone)]
@@ -190,6 +193,11 @@ impl Handle {
             "text": text,
             "sensitive": sensitive,
         }));
+    }
+
+    /// Types `text` into the window that has the keyboard once the launcher has closed.
+    pub fn type_text(&self, text: &str) {
+        self.send(json!({"type": "type", "text": text}));
     }
 
     pub fn copy_file(&self, path: &str, mime: &str) {
@@ -453,6 +461,7 @@ fn done(effect: Effect) -> Value {
         Effect::Stay => json!({"type": "done", "effect": "stay"}),
         Effect::Enter => json!({"type": "done", "effect": "enter"}),
         Effect::Query(query) => json!({"type": "done", "effect": "query", "query": query}),
+        Effect::Focus(app) => json!({"type": "done", "effect": "focus", "app": app}),
     }
 }
 
@@ -810,11 +819,12 @@ mod tests {
             handle.changed();
             handle.copy("text", true);
             handle.copy_file("/tmp/preview.gif", "image/gif");
+            handle.type_text("typed");
         }
     }
 
     #[test]
-    fn handle_writes_changed_and_copy_messages() {
+    fn handle_writes_changed_copy_and_type_messages() {
         let writer = SharedWriter::default();
         run_with(
             HandleExtension,
@@ -829,6 +839,8 @@ mod tests {
         assert_eq!(messages[1]["sensitive"], true);
         assert_eq!(messages[2]["path"], "/tmp/preview.gif");
         assert_eq!(messages[2]["mime"], "image/gif");
+        assert_eq!(messages[3]["type"], "type");
+        assert_eq!(messages[3]["text"], "typed");
     }
 
     #[test]

@@ -24,6 +24,7 @@ const TRENDING_KEY: &str = "@trending";
 const SEARCH: &str = "search";
 const COPY_LINK: &str = "copy-link";
 const COPY_GIF: &str = "copy-gif";
+const SAVE: &str = "save";
 const OPEN: &str = "open";
 
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
@@ -260,8 +261,9 @@ impl GifEntry {
             item = item.preview(path.to_string_lossy().into_owned());
         }
         if self.files.copy_gif().is_some() {
-            item =
-                item.add_action(Action::new(COPY_GIF, "Copy GIF").shortcut(Shortcut::ShiftEnter));
+            item = item
+                .add_action(Action::new(COPY_GIF, "Copy GIF").shortcut(Shortcut::ShiftEnter))
+                .add_action(Action::new(SAVE, "Save to Downloads"));
         }
         item.add_action(Action::new(OPEN, "Open in browser"))
     }
@@ -488,6 +490,7 @@ impl Extension for Gifs {
         match action {
             COPY_LINK => self.copy_link(entry),
             COPY_GIF => self.copy_gif(entry),
+            SAVE => self.save(entry),
             OPEN => {
                 if let Some(url) = entry.files.share_link().map(str::to_owned) {
                     thread::spawn(move || open_url(&url));
@@ -564,6 +567,27 @@ impl Gifs {
         Effect::Hide
     }
 
+    fn save(&self, entry: GifEntry) -> Effect {
+        let Some((url, size, ext)) = entry.files.copy_gif() else {
+            return Effect::Stay;
+        };
+        let cached = media_path(&self.cache_dir, &entry.slug, &size, &ext);
+        thread::spawn(move || {
+            let folder = downloads_dir();
+            if let Err(error) = fs::create_dir_all(&folder) {
+                eprintln!("flint-ext-gifs: cannot use {}: {error}", folder.display());
+                return;
+            }
+            let path = free_path(&folder, &entry.slug, &ext);
+            let saved = download_media(&url, &cached) && fs::copy(&cached, &path).is_ok();
+            if !saved {
+                let _ = fs::remove_file(&path);
+                eprintln!("flint-ext-gifs: cannot save {}", path.display());
+            }
+        });
+        Effect::Hide
+    }
+
     fn current_query(&self) -> String {
         self.state
             .lock()
@@ -574,6 +598,47 @@ impl Gifs {
             .unwrap_or_default()
             .to_owned()
     }
+}
+
+/// The user's downloads folder: `XDG_DOWNLOAD_DIR`, from the environment or from
+/// `user-dirs.dirs`, or else `~/Downloads`.
+fn downloads_dir() -> PathBuf {
+    let home = xdg_home("HOME", "");
+    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    fs::read_to_string(xdg_home("XDG_CONFIG_HOME", ".config").join("user-dirs.dirs"))
+        .ok()
+        .and_then(|dirs| configured_downloads(&dirs, &home))
+        .unwrap_or_else(|| home.join("Downloads"))
+}
+
+fn configured_downloads(dirs: &str, home: &Path) -> Option<PathBuf> {
+    let value = dirs
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?
+        .trim()
+        .trim_matches('"');
+    match value.strip_prefix("$HOME") {
+        Some(rest) => Some(home.join(rest.trim_start_matches('/'))),
+        None if value.starts_with('/') => Some(PathBuf::from(value)),
+        None => None,
+    }
+}
+
+/// `name.extension` in `folder`, numbered when that is taken.
+fn free_path(folder: &Path, name: &str, extension: &str) -> PathBuf {
+    let mut path = folder.join(format!("{name}.{extension}"));
+    let mut number = 1;
+    // Creating the file claims the name, so a save still downloading keeps it.
+    while let Err(error) = fs::File::create_new(&path) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            break;
+        }
+        path = folder.join(format!("{name}-{number}.{extension}"));
+        number += 1;
+    }
+    path
 }
 
 fn missing_key_item() -> Item {
@@ -1003,10 +1068,13 @@ fn download_media(url: &str, path: &Path) -> bool {
     if fs::create_dir_all(parent).is_err() {
         return false;
     }
+    // One temporary file per download, so two fetching the same file don't share it.
+    static DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = path.with_extension(format!(
-        "{}.{}.tmp",
+        "{}.{}-{}.tmp",
         path.extension().unwrap_or_default().to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let mut file = match fs::File::create(&temp) {
         Ok(file) => file,
@@ -1224,6 +1292,29 @@ mod tests {
           }
         }
     "#;
+
+    #[test]
+    fn downloads_folder_follows_user_dirs_and_saved_names_do_not_clash() {
+        let home = Path::new("/home/me");
+        let dirs = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/dl\"\n";
+        assert_eq!(configured_downloads(dirs, home), Some(home.join("dl")));
+        assert_eq!(
+            configured_downloads("XDG_DOWNLOAD_DIR=\"/data/dl\"\n", home),
+            Some(PathBuf::from("/data/dl"))
+        );
+        assert_eq!(
+            configured_downloads("XDG_DOWNLOAD_DIR=\"dl\"\n", home),
+            None
+        );
+        assert_eq!(configured_downloads("", home), None);
+
+        let folder = std::env::temp_dir().join(format!("flint-gifs-save-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        assert_eq!(free_path(&folder, "wave", "gif"), folder.join("wave.gif"));
+        fs::write(folder.join("wave.gif"), b"").unwrap();
+        assert_eq!(free_path(&folder, "wave", "gif"), folder.join("wave-1.gif"));
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn parses_complete_and_sparse_fixture_results() {
@@ -1476,6 +1567,7 @@ mod tests {
             [
                 Action::new("copy-link", "Copy link"),
                 Action::new("copy-gif", "Copy GIF").shortcut(Shortcut::ShiftEnter),
+                Action::new("save", "Save to Downloads"),
                 Action::new("open", "Open in browser"),
             ]
         );

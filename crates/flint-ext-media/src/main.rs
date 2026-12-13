@@ -10,6 +10,7 @@ use mpris::SessionBus;
 
 /// The key scope of the rows inside a player.
 const INSIDE: &str = "player";
+const FOCUS: &str = "focus";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Playback {
@@ -167,6 +168,13 @@ impl Extension for Media {
         let mut parts = key.splitn(3, ':');
         let scope = parts.next().unwrap_or_default();
         let listed = matches!(scope, "mode" | INSIDE);
+        if action == FOCUS {
+            // `firefox.instance_1_23` is a window of `firefox`.
+            return match parts.nth(1).and_then(|name| name.split('.').next()) {
+                Some(app) if !app.is_empty() => Effect::Focus(app.to_owned()),
+                _ => scope_effect(scope),
+            };
+        }
         let command = match action {
             "play" => Some(Command::Play),
             "pause" => Some(Command::Pause),
@@ -312,6 +320,7 @@ fn actions(first: Action, toggle: Command, shuffle: bool) -> Vec<Action> {
             actions.push(command.action());
         }
     }
+    actions.push(Action::new(FOCUS, "Focus Player Window"));
     actions
 }
 
@@ -539,6 +548,7 @@ mod tests {
                 ("previous", "Previous"),
                 ("shuffle", "Shuffle"),
                 ("stop", "Stop"),
+                ("focus", "Focus Player Window"),
             ]
         );
         assert_eq!(
@@ -549,6 +559,7 @@ mod tests {
                 ("previous", "Previous"),
                 ("shuffle", "Shuffle"),
                 ("stop", "Stop"),
+                ("focus", "Focus Player Window"),
             ]
         );
         assert!(rows.iter().all(|row| row.action.is_none()));
@@ -581,6 +592,7 @@ mod tests {
                 ("previous", "Previous"),
                 ("shuffle", "Shuffle"),
                 ("stop", "Stop"),
+                ("focus", "Focus Player Window"),
             ]
         );
         assert_eq!(labels(&rows[4])[0], ("shuffle", "Shuffle"));
@@ -647,6 +659,7 @@ mod tests {
                 ("next", "Next"),
                 ("previous", "Previous"),
                 ("stop", "Stop"),
+                ("focus", "Focus Player Window"),
             ]
         );
         assert_eq!(rows[0].detail, "Stopped");
@@ -722,6 +735,7 @@ mod tests {
                 ("player:previous:spotify", "Previous"),
                 ("player:shuffle:spotify", "Shuffle"),
                 ("player:stop:spotify", "Stop"),
+                ("player:focus:spotify", "Focus Player Window"),
             ])
         );
         assert_eq!(
@@ -780,6 +794,10 @@ mod tests {
         assert_eq!(run("mode:next:spotify", "next"), Effect::Stay);
         assert_eq!(run("mode:shuffle:spotify", "shuffle"), Effect::Stay);
         assert_eq!(run("mode:next:spotify", "stop"), Effect::Stay);
+        assert_eq!(
+            run("mode:play-pause:firefox.instance_1_23", "focus"),
+            Effect::Focus("firefox".into())
+        );
         assert_eq!(run("search:next:spotify", "previous"), Effect::Hide);
         assert_eq!(run("mode:switch:firefox.instance123", "next"), Effect::Stay);
         assert_eq!(

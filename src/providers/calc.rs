@@ -5,6 +5,7 @@ use iced::widget::svg;
 use super::{Action, Context, Effect, Icon, Item, Provider};
 
 const EVAL_TIMEOUT: Duration = Duration::from_millis(20);
+const COPY_EQUATION: &str = "copy-equation";
 const OPERATORS: [char; 12] = ['+', '-', '−', '*', '/', '^', '%', '(', ')', '!', '×', '÷'];
 
 #[derive(Default)]
@@ -65,7 +66,10 @@ impl Provider for Calculator {
             highlight: Vec::new(),
             detail: format!("= {query}"),
             kind: "Calculator",
-            actions: vec![Action::new("default", "Copy result")],
+            actions: vec![
+                Action::new("default", "Copy result"),
+                Action::new(COPY_EQUATION, "Copy expression = result"),
+            ],
             enter: false,
             icon: Icon::Symbol(svg::Handle::from_memory(
                 include_bytes!("../../assets/icons/calc.svg").as_slice(),
@@ -75,10 +79,21 @@ impl Provider for Calculator {
         }]
     }
 
-    fn activate(&mut self, key: &str, _action: &str, _cx: &Context) -> Effect {
-        crate::clipboard::copy_text(key.to_owned(), false);
+    fn activate(&mut self, key: &str, action: &str, _cx: &Context) -> Effect {
+        let text = match &self.last {
+            Some((expression, Some(raw))) if action == COPY_EQUATION && raw == key => {
+                equation(expression, raw)
+            }
+            _ => key.to_owned(),
+        };
+        crate::clipboard::copy_text(text, false);
         Effect::Hide
     }
+}
+
+/// What was typed and what it came to, as one line.
+fn equation(expression: &str, raw: &str) -> String {
+    format!("{} = {raw}", expression.trim())
 }
 
 fn is_plausible_math(query: &str) -> bool {
@@ -162,6 +177,11 @@ mod tests {
             config,
             compositor: None,
         }
+    }
+
+    #[test]
+    fn the_equation_is_the_expression_and_its_unformatted_result() {
+        assert_eq!(equation(" 2*600 ", "1200"), "2*600 = 1200");
     }
 
     #[test]

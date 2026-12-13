@@ -180,6 +180,11 @@ to open the clipboard mode directly.
   skipped and never stored.
 - Press Enter on an entry to copy it back to the clipboard.
 - Press Delete on an entry to remove it.
+- **Paste into Window** puts the entry into the window under the launcher: text is typed,
+  an image is pasted with Ctrl+V. It needs `wtype` (the Nix package brings its own) and a
+  compositor with the virtual keyboard protocol.
+- **Pin** keeps an entry at the top of the list and out of the `max_entries` roll-over;
+  **Unpin** lets it go again.
 - Stored under `$XDG_DATA_HOME/flint/clipboard/` (mode `0700`, files `0600`). Configure
   `[clipboard]` (`enabled`, `max_entries`) in `config.toml`.
 
@@ -204,7 +209,8 @@ file and folder names, and the folders on the way: `taxes summary` finds
 
 Type a math expression, percentage, base conversion, or unit conversion directly in the main
 search (e.g. `1920*1.5+84`, `5 ft to cm`, `0xff to decimal`, `20% of 150`). The answer appears
-pinned at the top; press Enter to copy the plain result to the clipboard.
+pinned at the top; press Enter to copy the plain result to the clipboard, or pick **Copy expression = result**
+to copy both (`2*600 = 1200`).
 
 ## Configuration
 
@@ -223,7 +229,8 @@ Search for actions such as `pause spotify` or `skip`, or run `flint show media` 
 the current track, control playback and shuffle, or switch players. Besides its own
 Enter action, every control row also lists the player's other actions (Play or Pause,
 Next, Previous, Shuffle when the player supports it, and Stop), and a **Switch to** row
-can send Play/Pause, Next, Previous, or Stop to that player without switching. Media
+can send Play/Pause, Next, Previous, or Stop to that player without switching. **Focus Player Window**
+jumps to the player's window when it has one. Media
 has no extension-specific settings.
 
 ### Translate
@@ -233,6 +240,8 @@ for one query (for example, `tr:de good morning`). Open Translate mode with
 `flint show translate` to translate without a prefix. Only those translation queries
 are sent to Google Translate. Press Enter on a translation to copy it and close flint.
 Its other action, **Open in Google Translate**, opens the same text in the browser.
+**Swap Languages** turns the query around: the translation becomes the text, translated
+back into the language the original was detected as.
 Any typed text can also be translated without the prefix: Tab on its Text row, choose
 **Translate to…** and pick the language.
 
@@ -283,6 +292,9 @@ prefixes are `g` (Google), `ddg` (DuckDuckGo), `gh` (GitHub), `yt` (YouTube),
 `w` (Wikipedia), `nix` (NixOS packages), `nixopt` (NixOS options), `hm` (Home Manager
 options), `crates` (crates.io), and `rs` (docs.rs). URLs and domains such as `example.com`
 get an Open row. Enter opens the row with `xdg-open`; **Copy link** copies its URL instead.
+**Open in Private Window** opens it in a private window of your default browser (Firefox,
+Chromium and their relatives are recognised). For another browser, set
+`private_command = ["my-browser", "--private"]`; the URL is added at the end.
 
 Anything else is searched from its Text row: **Search the web** uses the default engine and
 **Search with…** lets you pick one.
@@ -302,7 +314,8 @@ Open **Emoji** from the launcher or run `flint show emoji`. Filter by name or
 shortcode (for example, `grin face` or `tada`), or use `:fire` in the main search.
 The picker also matches typed symbols like `±`. Press Enter to copy the selected
 character. **Copy name** and **Copy code point** copy its name (`fire`) or its code
-points (`U+1F525`) instead. The picker works offline and has no extension settings.
+points (`U+1F525`) instead. **Type into Window** types the character into the window
+under the launcher (needs `wtype`, as for the clipboard). The picker works offline and has no extension settings.
 
 ### Bluetooth
 
@@ -314,6 +327,9 @@ devices show their battery level when BlueZ reports it.
 Each device also has a **Forget device** action that removes its pairing. It has no
 shortcut, and it only runs when you choose it a second time within 10 seconds: the
 first time, the row asks you to choose Forget again.
+
+**Scan for New Devices** on the power row looks for devices in pairing mode for 30 seconds and
+lists them as new devices; Enter on one pairs it, trusts it and connects.
 
 Requires BlueZ on the system bus. There are no `[extensions.bluetooth]` settings.
 

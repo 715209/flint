@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 
 const COPY: &str = "copy";
+const TYPE: &str = "type";
 const COPY_NAME: &str = "copy-name";
 const COPY_CODE_POINT: &str = "copy-code-point";
 
@@ -213,6 +214,7 @@ impl Extension for Emoji {
                     format!("{} {}", entry.character, entry.name.to_lowercase()),
                 )
                 .add_action(Action::new(COPY, "Copy"))
+                .add_action(Action::new(TYPE, "Type into Window"))
                 .add_action(Action::new(COPY_NAME, "Copy name"))
                 .add_action(Action::new(COPY_CODE_POINT, "Copy code point"));
                 if mode {
@@ -226,6 +228,12 @@ impl Extension for Emoji {
 
     fn run_action(&mut self, key: &str, action: &str) -> Effect {
         let text = match action {
+            TYPE => {
+                if let Some(handle) = &self.handle {
+                    handle.type_text(key);
+                }
+                return Effect::Hide;
+            }
             COPY => key.to_owned(),
             COPY_NAME => {
                 let Some(entry) = self.catalog.iter().find(|entry| entry.character == key) else {
@@ -270,6 +278,7 @@ mod tests {
             rows[0].actions,
             [
                 Action::new("copy", "Copy"),
+                Action::new("type", "Type into Window"),
                 Action::new("copy-name", "Copy name"),
                 Action::new("copy-code-point", "Copy code point"),
             ]
@@ -391,6 +400,7 @@ mod tests {
     fn actions_copy_character_name_or_code_points_and_hide() {
         let input = Cursor::new(concat!(
             "{\"type\":\"init\",\"settings\":{}}\n",
+            "{\"type\":\"activate\",\"key\":\"🔥\",\"action\":\"type\"}\n",
             "{\"type\":\"activate\",\"key\":\"🔥\",\"action\":\"copy\"}\n",
             "{\"type\":\"activate\",\"key\":\"🔥\",\"action\":\"copy-name\"}\n",
             "{\"type\":\"activate\",\"key\":\"❤️‍🔥\",\"action\":\"copy-code-point\"}\n",
@@ -415,6 +425,8 @@ mod tests {
         assert_eq!(
             messages,
             [
+                message(r#"{"type":"type","text":"🔥"}"#.into()),
+                done("hide"),
                 copy("🔥"),
                 done("hide"),
                 copy("fire"),
