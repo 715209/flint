@@ -55,6 +55,18 @@ binds {
 }
 ```
 
+flint asks niri to blur what is behind its panels (`blur` in the config). niri blurs the
+wallpaper by default; this rule makes it blur the windows under the launcher instead:
+
+```kdl
+layer-rule {
+    match namespace="^flint$"
+    background-effect { xray false; }
+}
+```
+
+The strength of the blur is set in niri's own `blur` block.
+
 ## Usage
 
 `flint daemon` is the resident process; `flint toggle`, `flint show [mode]`, `flint hide` and
