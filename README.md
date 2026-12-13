@@ -81,13 +81,43 @@ focused tile.
 | Enter | Runs the action on the selection |
 | Tab / Shift+Tab | Moves to the action tile to pick another action / back |
 | Down | Shows the list under the tiles, then moves through it |
-| Escape | Closes the list, then leaves the action tile, then hides the launcher |
+| Right | Steps into the selected row when it is marked with `›`: a folder's contents, a Bluetooth device's actions, a media player's controls |
+| Left | Steps back out, with what was typed and selected before |
+| Escape | Closes the list, then leaves the action tile, then steps back out, then hides the launcher |
+
+Right and Left are still the text cursor's keys. Right steps in only when the cursor is at
+the end of what is typed (or nothing is typed) and the selected row has a `›`; Left steps
+back only when the cursor is at the start. Anywhere else, with Shift or Ctrl held, or while
+a key is held down and repeating, they move the cursor as usual, so a held arrow stops at the
+end of the text instead of stepping on. Inside a row, typing filters what it lists, Right
+goes deeper where there is a `›`, and Backspace on an empty filter steps back like Left. In
+a grid the arrows move between cells.
 
 Modes such as clipboard history and GIFs open with their list showing.
 
 An action that ends in "…" needs one more thing, such as the workspace to move a window to.
 Enter or Tab on it opens a third tile with the choices listed below; type to filter, Enter runs
 the action, and Escape goes back to the action.
+
+What a result can do besides Enter:
+
+- **Apps** list the actions their desktop file declares, such as Firefox's **New Window** and
+  **New Private Window**. An app that takes files also has **Open File…**: pick the file from
+  the file index, the ones you opened lately first.
+- **Windows** have **Focus**, **Close**, **Move to Workspace…**, **Move to Monitor…**,
+  **Toggle Fullscreen**, **Toggle Maximized**, **Toggle Floating** and **Screenshot**.
+- **Files** have **Open With…**: the apps that declare the file's type come first, and any
+  other app that takes files is reachable by typing its name.
+
+### Typed text
+
+Whatever you type in the main search is also offered as a **Text** row, always the last one,
+so it never pushes a match down and is the only row when nothing matches. With the list
+open, Up from the first row reaches it. Enter searches the web for it. Tab shows its other
+actions: **Copy**, **Search with…** (pick the engine), **Search GIFs**, and
+**Translate to…** (pick the language). Enter runs the action you picked last time.
+Extensions add their own actions to this row; see
+[docs/extensions.md](docs/extensions.md).
 
 ### Pick from stdin (dmenu)
 
@@ -131,10 +161,12 @@ a week.
 - Enter runs the action you picked last time for that result. Pick another one from the
   action list to change it. Only actions that close the launcher are remembered, so a
   toggle or a removal never becomes what Enter does.
+- The target you picked leads the list next time: the app for **Open With…**, per file
+  extension, the language for **Translate to…**, the engine for **Search with…**.
 
 Clipboard entries, calculator results and dmenu lines are never recorded. The rest is kept
 in `~/.local/state/flint` (`history.json`, `usage.json`, `picks.json`, `actions.json`,
-`files.json`), readable by you only; it includes the beginnings of what you typed and the
+`targets.json`, `files.json`), readable by you only; it includes the beginnings of what you typed and the
 web addresses you opened. Delete the files to start over.
 
 ### Clipboard history
@@ -160,9 +192,10 @@ file and folder names, and the folders on the way: `taxes summary` finds
 - The main search also shows up to three files, for a query of three or more characters whose
   words each start a word of the name.
 - A query starting with `/` or `~/` browses that folder instead, in the main search as well;
-  what follows the last slash filters it. **Browse** on a folder steps into it.
-- Enter opens with the default application. The other actions are **Show in Folder** and
-  **Copy Path**.
+  what follows the last slash filters it. Right on a folder, or its **Browse** action,
+  steps into it; Left steps back out.
+- Enter opens with the default application. The other actions are **Open With…**,
+  **Show in Folder** and **Copy Path**.
 - The folders in `roots` are indexed in memory at startup and again when the launcher is shown
   and the index is over a minute old. Hidden and git-ignored entries are skipped, as are the
   names in `exclude`. Configure `[files]` (`enabled`, `roots`, `exclude`) in `config.toml`.
@@ -200,6 +233,8 @@ for one query (for example, `tr:de good morning`). Open Translate mode with
 `flint show translate` to translate without a prefix. Only those translation queries
 are sent to Google Translate. Press Enter on a translation to copy it and close flint.
 Its other action, **Open in Google Translate**, opens the same text in the browser.
+Any typed text can also be translated without the prefix: Tab on its Text row, choose
+**Translate to…** and pick the language.
 
 ```toml
 [extensions.translate]
@@ -212,7 +247,8 @@ alt_target = "nl" # Used when the detected source is already the target.
 Type `gif <query>` to search KLIPY without making a request from the main search, then
 press Enter to open the animated grid. Run `flint show gifs` to browse trending GIFs.
 Enter copies a share link; Shift+Enter copies the GIF file. A GIF's third action,
-**Open in browser**, opens the share link with `xdg-open`.
+**Open in browser**, opens the share link with `xdg-open`. **Search GIFs** on the Text
+row opens the grid for whatever you typed.
 
 Get an API key at [partner.klipy.com](https://partner.klipy.com), then configure:
 
@@ -245,12 +281,14 @@ KLIPY test keys are limited to 100 requests per hour.
 Type a prefix and some text, such as `g flint launcher` or `gh wayland`. The built-in
 prefixes are `g` (Google), `ddg` (DuckDuckGo), `gh` (GitHub), `yt` (YouTube),
 `w` (Wikipedia), `nix` (NixOS packages), `nixopt` (NixOS options), `hm` (Home Manager
-options), `crates` (crates.io), and `rs` (docs.rs). Other queries get a low-priority web
-search row, and URLs and domains such as `example.com` also get an Open row.
-Enter opens the row with `xdg-open`; **Copy link** copies its URL instead.
+options), `crates` (crates.io), and `rs` (docs.rs). URLs and domains such as `example.com`
+get an Open row. Enter opens the row with `xdg-open`; **Copy link** copies its URL instead.
+
+Anything else is searched from its Text row: **Search the web** uses the default engine and
+**Search with…** lets you pick one.
 
 Add or override prefixes with HTTP(S) URL templates containing `{query}`, and set
-the default prefix for the fallback search (defaults to `g`):
+the default prefix used by **Search the web** (defaults to `g`):
 
 ```toml
 [extensions.websearch]

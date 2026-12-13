@@ -66,6 +66,7 @@ impl Provider for Calculator {
             detail: format!("= {query}"),
             kind: "Calculator",
             actions: vec![Action::new("default", "Copy result")],
+            enter: false,
             icon: Icon::Symbol(svg::Handle::from_memory(
                 include_bytes!("../../assets/icons/calc.svg").as_slice(),
             )),
@@ -250,7 +251,9 @@ mod tests {
                 icon: None,
                 exec: vec!["true".into()],
                 terminal: false,
+                ..App::default()
             }],
+            ..AppIndex::default()
         };
         let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(Calculator::new())];
         let rows = rank(
@@ -262,7 +265,8 @@ mod tests {
             &mut providers,
             &cx,
         );
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].kind, "Text");
         assert_eq!(rows[0].title, "2");
         assert_eq!(rows[0].kind, "Calculator");
         assert!(matches!(

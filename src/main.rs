@@ -1,5 +1,6 @@
 mod apps;
 mod capture;
+mod caret;
 mod clipboard;
 mod compositor;
 mod config;
@@ -12,6 +13,7 @@ mod results;
 mod screenshot;
 mod search;
 mod selector;
+mod text;
 mod theme;
 mod ui;
 mod usage;

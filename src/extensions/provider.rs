@@ -1,17 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::apps;
 use crate::providers::{
-    Action, Context, Effect, Icon, Item, Layout, Mode, Notify, Provider, Shortcut,
+    Action, Choice, Context, Effect, Icon, Item, Layout, Mode, Notify, Provider, Shortcut,
 };
 #[cfg(test)]
 use crate::search::Match;
 use crate::search::Matcher;
 
-use super::host::{Activation, Host, ProcessAction, ProcessItem, Snapshot};
+use super::host::{Activation, Done, Host, ProcessAction, ProcessItem, Snapshot};
 use super::icon_cache::IconCache;
 use super::manifest::{Command, Manifest};
 
@@ -30,6 +30,13 @@ pub struct ExtensionProvider {
     armed: Option<(String, Instant)>,
     last_query: Option<String>,
     last_sent: Option<(String, bool, u64)>,
+    text_actions: Vec<Action>,
+    /// What each text action was last aimed at, shown when the extension answers late.
+    text_targets: HashMap<String, Vec<Choice>>,
+    /// The query the process was last asked, to ask again from inside one of its rows.
+    asked: Option<(String, bool)>,
+    /// The rows stepped into, as last seen, for when what is typed outside stops matching.
+    entered: HashMap<String, ProcessItem>,
 }
 
 impl ExtensionProvider {
@@ -57,13 +64,27 @@ impl ExtensionProvider {
             });
         }
         let host = Host::new(&manifest, notify.clone(), icons.clone(), bundled_dir);
+        let text_actions = manifest
+            .text_actions
+            .iter()
+            .map(|action| Action {
+                id: intern(action.id.clone()),
+                label: intern(action.label.clone()),
+                shortcut: None,
+                target: action.target.clone().map(intern),
+            })
+            .collect();
         Self {
+            text_actions,
+            text_targets: HashMap::new(),
+            entered: HashMap::new(),
             manifest,
             host,
             icons,
             armed: None,
             last_query: None,
             last_sent: None,
+            asked: None,
         }
     }
 
@@ -84,7 +105,21 @@ impl ExtensionProvider {
             return false;
         }
         self.last_sent = Some(current);
+        self.asked = Some((query.to_owned(), mode));
         true
+    }
+
+    /// Asks again for the rows a level was entered from, once they may have changed.
+    fn ask_again(&mut self) {
+        let Some((query, mode)) = self.asked.clone() else {
+            return;
+        };
+        let generation = self.host.as_ref().map_or(0, Host::changed_generation);
+        if self.should_send(&query, mode, generation)
+            && let Some(host) = &mut self.host
+        {
+            host.query(&query, mode);
+        }
     }
 
     fn command_key(index: usize) -> String {
@@ -113,6 +148,7 @@ impl ExtensionProvider {
             detail: self.detail_for(&key, &command.detail),
             kind: "Command",
             actions: vec![Action::new("default", "Run")],
+            enter: false,
             icon: self.icons.get(command.icon.as_deref()),
             preview: None,
             score: matched.score as f32,
@@ -145,6 +181,7 @@ impl ExtensionProvider {
             detail: self.detail_for(&key, &item.detail),
             kind: intern(item.kind.unwrap_or_else(|| self.manifest.title.to_owned())),
             actions: item_actions(item.action, item.alt_action, item.actions),
+            enter: !item.children.is_empty(),
             icon: if mode && self.manifest.layout == Layout::Grid {
                 self.icons.get_grid_thumbnail(item.icon.as_deref())
             } else {
@@ -153,6 +190,28 @@ impl ExtensionProvider {
             preview: item.preview.map(PathBuf::from),
             score,
         })
+    }
+
+    /// The rows inside `parent` that match `query`: in the extension's order while nothing
+    /// is typed, best match first after.
+    fn child_items(&self, parent: ProcessItem, query: &str) -> Vec<Item> {
+        let query = query.trim();
+        let mut matcher = Matcher::new(query);
+        let mut rows: Vec<Item> = parent
+            .children
+            .into_iter()
+            .filter_map(|item| {
+                let item = ProcessItem {
+                    score: None,
+                    ..item
+                };
+                self.process_item(item, &mut matcher, false, true)
+            })
+            .collect();
+        if !query.is_empty() {
+            rows.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+        rows
     }
 
     fn detail_for(&self, key: &str, detail: &str) -> String {
@@ -179,6 +238,7 @@ impl ExtensionProvider {
             detail: String::new(),
             kind: "Extension",
             actions: vec![Action::new("default", "Open")],
+            enter: false,
             icon: Icon::None,
             preview: None,
             score: matched.score as f32,
@@ -239,7 +299,9 @@ impl ExtensionProvider {
             .host
             .as_ref()
             .and_then(Host::snapshot)
-            .and_then(|snapshot| snapshot.items.into_iter().find(|item| item.key == item_key))
+            .and_then(|snapshot| find_item(snapshot.items, item_key))
+            // A row stepped into may be hidden by what is typed outside it.
+            .or_else(|| find_item(self.entered.values().cloned().collect(), item_key))
         else {
             self.armed = None;
             return Effect::Hide;
@@ -267,8 +329,8 @@ impl ExtensionProvider {
             .as_mut()
             .and_then(|host| host.activate(item_key, activation))
         {
-            Some(effect) => {
-                let effect = self.map_effect(&effect);
+            Some(done) => {
+                let effect = self.map_effect(done);
                 if matches!(effect, Effect::Stay) {
                     self.last_sent = None;
                 }
@@ -278,10 +340,11 @@ impl ExtensionProvider {
         }
     }
 
-    fn map_effect(&self, effect: &str) -> Effect {
-        match effect {
-            "stay" => Effect::Stay,
-            "enter" => Effect::Enter(self.manifest.name),
+    fn map_effect(&self, done: Done) -> Effect {
+        match (done.effect.as_deref(), done.query) {
+            (Some("stay"), _) => Effect::Stay,
+            (Some("enter"), _) => Effect::Enter(self.manifest.name),
+            (Some("query"), Some(query)) => Effect::Query(query),
             _ => Effect::Hide,
         }
     }
@@ -374,10 +437,73 @@ impl Provider for ExtensionProvider {
         self.activate_item(key, action)
     }
 
+    fn text_actions(&self) -> Vec<Action> {
+        self.text_actions.clone()
+    }
+
+    fn text_default(&self) -> Option<&str> {
+        let action = self.manifest.text_actions.iter().find(|a| a.default)?;
+        Some(&action.id)
+    }
+
+    fn text_targets(&mut self, action: &str, text: &str, _cx: &Context<'_>) -> Vec<Choice> {
+        let answer = self
+            .host
+            .as_mut()
+            .and_then(|host| host.text_targets(action, text));
+        if let Some(targets) = answer {
+            let choices = targets
+                .into_iter()
+                .map(|target| Choice {
+                    key: target.key,
+                    title: target.title,
+                    detail: target.detail,
+                })
+                .collect();
+            self.text_targets.insert(action.to_owned(), choices);
+        }
+        self.text_targets.get(action).cloned().unwrap_or_default()
+    }
+
+    fn act_on_text(
+        &mut self,
+        action: &str,
+        text: &str,
+        target: Option<&str>,
+        _cx: &Context<'_>,
+    ) -> Effect {
+        if !self.text_actions.iter().any(|listed| listed.id == action) {
+            return Effect::Stay;
+        }
+        match self
+            .host
+            .as_mut()
+            .and_then(|host| host.text_action(action, text, target))
+        {
+            Some(done) => self.map_effect(done),
+            None => Effect::Hide,
+        }
+    }
+
+    fn children(&mut self, key: &str, query: &str, _cx: &Context<'_>) -> Option<Vec<Item>> {
+        let key = Self::item_key_value(key)?;
+        self.ask_again();
+        let snapshot = self.host.as_ref().and_then(Host::snapshot)?;
+        let filtered = self
+            .asked
+            .as_ref()
+            .is_some_and(|(asked, _)| !asked.trim().is_empty());
+        let found = find_item(snapshot.items, key).filter(|item| !item.children.is_empty());
+        let parent = keep_entered(&mut self.entered, key, found, filtered)?;
+        Some(self.child_items(parent, query))
+    }
+
     fn shown(&mut self) {
+        self.entered.clear();
         self.armed = None;
         self.last_query = None;
         self.last_sent = None;
+        self.asked = None;
         if let Some(host) = &mut self.host {
             host.shown();
         }
@@ -419,7 +545,39 @@ fn item_actions(
     listed
 }
 
-fn intern(value: String) -> &'static str {
+/// The item with `key`, at any depth.
+/// The row stepped into: as `found` now, or as last seen when a filter may be what hides it.
+/// Without a filter a missing row is gone.
+fn keep_entered(
+    entered: &mut HashMap<String, ProcessItem>,
+    key: &str,
+    found: Option<ProcessItem>,
+    filtered: bool,
+) -> Option<ProcessItem> {
+    match found {
+        Some(item) => {
+            entered.insert(key.to_owned(), item.clone());
+            Some(item)
+        }
+        None if filtered => entered.get(key).cloned(),
+        None => {
+            entered.remove(key);
+            None
+        }
+    }
+}
+
+fn find_item(items: Vec<ProcessItem>, key: &str) -> Option<ProcessItem> {
+    items.into_iter().find_map(|item| {
+        if item.key == key {
+            Some(item)
+        } else {
+            find_item(item.children, key)
+        }
+    })
+}
+
+pub(crate) fn intern(value: String) -> &'static str {
     let strings = INTERNER.get_or_init(|| Mutex::new(HashSet::new()));
     let mut strings = strings.lock().expect("extension string interner poisoned");
     if let Some(existing) = strings.get(value.as_str()) {
@@ -464,6 +622,7 @@ mod tests {
             layout: crate::providers::Layout::List,
             placeholder: None,
             commands,
+            text_actions: Vec::new(),
             settings: serde_json::json!({}),
         }
     }
@@ -662,6 +821,7 @@ mod tests {
                     preview: None,
                     score: None,
                     confirm: false,
+                    children: Vec::new(),
                 },
                 &mut matcher,
                 false,
@@ -688,6 +848,7 @@ mod tests {
                         preview: None,
                         score: None,
                         confirm: false,
+                        children: Vec::new(),
                     },
                     &mut matcher,
                     false,
@@ -712,12 +873,117 @@ mod tests {
                         preview: None,
                         score: Some(100.0),
                         confirm: false,
+                        children: Vec::new(),
                     },
                     &mut matcher,
                     false,
                     false,
                 )
                 .is_none()
+        );
+    }
+
+    fn process_item(key: &str, title: &str, children: Vec<ProcessItem>) -> ProcessItem {
+        ProcessItem {
+            key: key.into(),
+            title: title.into(),
+            detail: String::new(),
+            kind: None,
+            action: None,
+            alt_action: None,
+            actions: Vec::new(),
+            icon: None,
+            preview: None,
+            score: None,
+            confirm: false,
+            children,
+        }
+    }
+
+    #[test]
+    fn rows_with_children_can_be_stepped_into() {
+        let _guard = TEST_NOTIFY_LOCK.lock().unwrap();
+        let notify = Notify::new();
+        let config = Config::default();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let provider = ExtensionProvider::new(test_manifest(Vec::new()), notify, icons);
+        let device = || {
+            process_item(
+                "device",
+                "Headphones",
+                vec![
+                    process_item("device/toggle", "Disconnect", Vec::new()),
+                    process_item(
+                        "device/forget",
+                        "Forget device",
+                        vec![process_item("device/forget/sure", "Really", Vec::new())],
+                    ),
+                ],
+            )
+        };
+        let mut matcher = Matcher::new("");
+        let mut row = |item| {
+            provider
+                .process_item(item, &mut matcher, true, true)
+                .unwrap()
+        };
+        assert!(row(device()).enter);
+        assert!(!row(process_item("plain", "Plain", Vec::new())).enter);
+
+        let titles = |query: &str| -> Vec<(String, bool)> {
+            provider
+                .child_items(device(), query)
+                .into_iter()
+                .map(|item| (item.title, item.enter))
+                .collect()
+        };
+        assert_eq!(
+            titles(""),
+            [("Disconnect".into(), false), ("Forget device".into(), true)]
+        );
+        assert_eq!(titles(" forg "), [("Forget device".into(), true)]);
+        assert!(titles("zzz").is_empty());
+
+        let found = |key: &str| find_item(vec![device()], key).map(|item| item.title);
+        assert_eq!(found("device").as_deref(), Some("Headphones"));
+        assert_eq!(found("device/forget/sure").as_deref(), Some("Really"));
+        assert_eq!(found("missing"), None);
+    }
+
+    #[test]
+    fn a_row_stepped_into_stays_when_the_filter_outside_stops_matching() {
+        let mut entered = HashMap::new();
+        let player = || {
+            process_item(
+                "player",
+                "Song",
+                vec![process_item("next", "Next", Vec::new())],
+            )
+        };
+        let title = |item: Option<ProcessItem>| item.map(|item| item.title);
+
+        // Never seen: nothing to fall back on.
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, true)),
+            None
+        );
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", Some(player()), true)).as_deref(),
+            Some("Song")
+        );
+        // The track changed and the filter no longer matches it.
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, true)).as_deref(),
+            Some("Song")
+        );
+        // Without a filter the row is really gone, and stays gone.
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, false)),
+            None
+        );
+        assert_eq!(
+            title(keep_entered(&mut entered, "player", None, true)),
+            None
         );
     }
 
@@ -746,6 +1012,7 @@ mod tests {
             layout: crate::providers::Layout::List,
             placeholder: None,
             commands: Vec::new(),
+            text_actions: Vec::new(),
             settings: serde_json::json!({}),
         };
         let bundled_dir = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions"));

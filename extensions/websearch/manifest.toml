@@ -2,3 +2,13 @@ name = "websearch"
 title = "Web Search"
 exec = ["flint-ext-websearch"]
 search = true
+
+[[text_action]]
+id = "search"
+label = "Search the web"
+default = true
+
+[[text_action]]
+id = "search-with"
+label = "Search with…"
+target = "Engine"

@@ -28,7 +28,8 @@ use iced_exwlshell::to_layer_message;
 
 use crate::apps::{self, AppIndex};
 use crate::capture::{self, Shot};
-use crate::compositor::{self, Compositor, WindowInfo};
+use crate::caret::{self, Caret};
+use crate::compositor::{self, Compositor, WindowInfo, WindowState};
 use crate::config::Config;
 use crate::grid::{GRID_GAP, GridMetrics, LIST_PADDING, ROW_HEIGHT, grid_metrics};
 use crate::history::History;
@@ -37,7 +38,7 @@ use crate::providers::dmenu::{self, Dmenu};
 use crate::providers::{
     self, Action, Choice, Context, Effect, Icon, Layout, Notify, Provider, Shortcut,
 };
-use crate::results::{self, MOVE_TO_WORKSPACE, Row, Target};
+use crate::results::{self, MOVE_TO_MONITOR, MOVE_TO_WORKSPACE, OPEN_FILE, Row, Target};
 use crate::screenshot::{self, Kind};
 use crate::search::Matcher;
 use crate::selector::{self, Selector};
@@ -230,11 +231,44 @@ enum Pane {
     Target,
 }
 
+/// A row that was stepped into, and what to put back on the way out.
+struct Level {
+    provider: usize,
+    key: String,
+    title: String,
+    query: String,
+    /// The [`Row::id`] that was selected, and where it was in case it is gone.
+    selected: (String, usize),
+    scroll: usize,
+    list_open: bool,
+}
+
+/// What a picked target is remembered under: the action, per provider, and for a file per
+/// extension. `None` where the order of the targets means something.
+fn aim_scope(row: &Row, action: &str) -> Option<String> {
+    match &row.target {
+        Target::Provider { key, .. } => {
+            let name = row.id.split('/').next().unwrap_or_default();
+            let extension = std::path::Path::new(key)
+                .extension()
+                .filter(|_| name == "files")
+                .map(|extension| extension.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            Some(format!("{name}/{action}/{extension}"))
+        }
+        Target::Text(_) => Some(format!("text/{action}")),
+        Target::App(_) | Target::Window(_) => None,
+    }
+}
+
 /// An action waiting for its target.
 struct Aim {
     /// The [`Action::id`] to run once a target is picked.
     action: &'static str,
     choices: Vec<Choice>,
+    /// The provider that supplies `choices` anew for what is typed, instead of them
+    /// being filtered here.
+    supplier: Option<usize>,
     /// Filter typed into the target tile.
     query: String,
     selected: usize,
@@ -252,6 +286,11 @@ struct Flint {
     dmenu: Dmenu,
     providers: Vec<Box<dyn Provider>>,
     mode: Option<usize>,
+    /// The rows stepped into, outermost first.
+    levels: Vec<Level>,
+    /// The [`Row::id`] to select once the rows are back.
+    reselect: Option<String>,
+    caret: Caret,
     preview_notify: PreviewNotify,
     preview_generation: u64,
     preview_loading: HashSet<PreviewKey>,
@@ -307,6 +346,9 @@ impl Flint {
             dmenu,
             providers,
             mode: None,
+            levels: Vec::new(),
+            reselect: None,
+            caret: Caret::default(),
             preview_notify,
             preview_generation: 0,
             preview_loading: HashSet::new(),
@@ -437,6 +479,7 @@ impl Flint {
                 Task::none()
             }
             Message::Indexed(index) => {
+                apps::set_current(Arc::clone(&index));
                 self.index = index;
                 if self.window.is_some() {
                     self.refresh();
@@ -449,6 +492,7 @@ impl Flint {
                     aim.query = query;
                     aim.selected = 0;
                 }
+                self.supply_choices();
                 Task::none()
             }
             Message::Query(query) if self.pane == Pane::Action => {
@@ -482,6 +526,12 @@ impl Flint {
                 if !std::mem::take(&mut self.just_emptied) && self.action_query.is_empty() {
                     self.set_pane(Pane::Subject);
                     return operation::focus(INPUT_ID);
+                }
+                Task::none()
+            }
+            Message::LeaveMode if !self.levels.is_empty() => {
+                if !std::mem::take(&mut self.just_emptied) && self.query.is_empty() {
+                    return self.step_out();
                 }
                 Task::none()
             }
@@ -540,9 +590,21 @@ impl Flint {
                 } else if self.pane == Pane::Action {
                     self.set_pane(Pane::Subject);
                     operation::focus(INPUT_ID)
+                } else if !self.levels.is_empty() {
+                    self.step_out()
                 } else {
                     self.hide()
                 }
+            }
+            Message::Move(Movement::Right) if self.caret.at_end() && self.can_step_in() => {
+                self.step_in()
+            }
+            Message::Move(Movement::Left)
+                if self.caret.at_start()
+                    && self.pane == Pane::Subject
+                    && !self.levels.is_empty() =>
+            {
+                self.step_out()
             }
             Message::Move(Movement::Down) if !self.list_open => {
                 self.list_open = true;
@@ -908,18 +970,34 @@ impl Flint {
         match row.target.clone() {
             Target::App(i) => {
                 let app = &self.index.apps[i];
-                match apps::launch(app, &self.config) {
+                let launched = match action {
+                    "open" => apps::launch(app, &self.config),
+                    action => apps::launch_action(app, action, &self.config),
+                };
+                match launched {
                     Ok(()) => {
                         self.history.record(&app.id);
                         self.usage.record(&row_id, &self.query);
+                        if picked {
+                            self.usage.choose(&row_id, action);
+                        }
                     }
                     Err(e) => eprintln!("flint: failed to launch {}: {e}", app.id),
                 }
             }
             Target::Window(id) => {
                 if let Some(compositor) = &self.compositor {
+                    let toggle = |state| {
+                        compositor
+                            .toggle(id, state)
+                            .and_then(|()| compositor.focus(id))
+                    };
                     let result = match action {
                         "close" => compositor.close(id),
+                        "screenshot" => compositor.screenshot_window(id),
+                        "fullscreen" => toggle(WindowState::Fullscreen),
+                        "maximize" => toggle(WindowState::Maximized),
+                        "floating" => toggle(WindowState::Floating),
                         _ => compositor.focus(id),
                     };
                     match result {
@@ -949,6 +1027,17 @@ impl Flint {
                 }
                 return self.apply_effect(effect);
             }
+            Target::Text(text) => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let effect = crate::text::run(&mut self.providers, &text, action, None, &cx);
+                if picked && matches!(effect, Effect::Hide) {
+                    self.usage.choose(&row_id, action);
+                }
+                return self.apply_effect(effect);
+            }
         }
         self.hide()
     }
@@ -958,7 +1047,7 @@ impl Flint {
         let Some(aim) = &self.aim else {
             return Task::none();
         };
-        let action = aim.action;
+        let (action, supplier) = (aim.action, aim.supplier);
         let (Some(target), Some(row)) = (
             self.choices()
                 .get(aim.selected)
@@ -968,12 +1057,36 @@ impl Flint {
             return Task::none();
         };
         match row.target.clone() {
-            Target::App(_) => Task::none(),
+            Target::App(i) => {
+                if action != OPEN_FILE {
+                    return Task::none();
+                }
+                let (app, row_id) = (&self.index.apps[i], row.id.clone());
+                match apps::launch_with_file(app, &target, &self.config) {
+                    Ok(()) => {
+                        self.history.record(&app.id);
+                        self.usage.record(&row_id, &self.query);
+                        self.usage.choose(&row_id, action);
+                        if let Some(provider) = supplier.and_then(|i| self.providers.get_mut(i)) {
+                            provider.chose(&target);
+                        }
+                    }
+                    Err(e) => eprintln!("flint: failed to launch {}: {e}", app.id),
+                }
+                self.hide()
+            }
             Target::Window(id) => {
-                if let (Some(compositor), MOVE_TO_WORKSPACE, Ok(workspace)) =
-                    (&self.compositor, action, target.parse())
-                {
-                    match compositor.move_to_workspace(id, workspace) {
+                if let Some(compositor) = &self.compositor {
+                    let moved = match (action, target.parse()) {
+                        (MOVE_TO_WORKSPACE, Ok(workspace)) => {
+                            compositor.move_to_workspace(id, workspace)
+                        }
+                        (MOVE_TO_MONITOR, _) => compositor
+                            .move_to_output(id, &target)
+                            .and_then(|()| compositor.focus(id)),
+                        _ => return Task::none(),
+                    };
+                    match moved {
                         Ok(()) => {
                             let row_id = row.id.clone();
                             self.used_window(id, &row_id);
@@ -992,12 +1105,32 @@ impl Flint {
                     return Task::none();
                 };
                 let (learns, row_id) = (provider.learns(), row.id.clone());
+                let scope = aim_scope(row, action);
                 let effect = provider.activate_on(&key, action, &target, &cx);
                 if learns {
                     self.usage.record(&row_id, &self.query);
                     if matches!(effect, Effect::Hide) {
                         self.usage.choose(&row_id, action);
+                        if let Some(scope) = scope {
+                            self.usage.aim(&scope, &target);
+                        }
                     }
+                }
+                self.apply_effect(effect)
+            }
+            Target::Text(text) => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let (row_id, scope) = (row.id.clone(), aim_scope(row, action));
+                let effect =
+                    crate::text::run(&mut self.providers, &text, action, Some(&target), &cx);
+                if let Some(scope) = scope {
+                    self.usage.aim(&scope, &target);
+                }
+                if matches!(effect, Effect::Hide) {
+                    self.usage.choose(&row_id, action);
                 }
                 self.apply_effect(effect)
             }
@@ -1034,19 +1167,44 @@ impl Flint {
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
+        let mut supplier = None;
         let choices = match row.target.clone() {
-            Target::App(_) => Vec::new(),
-            Target::Window(_) => self
-                .compositor
-                .iter()
-                .filter(|_| action == MOVE_TO_WORKSPACE)
-                .flat_map(|compositor| compositor.workspaces())
-                .map(|workspace| Choice {
-                    key: workspace.id.to_string(),
-                    title: workspace.label,
-                    detail: workspace.output,
-                })
-                .collect(),
+            Target::App(_) => {
+                let kind = row.actions.iter().find(|a| a.id == action);
+                let kind = kind.and_then(|a| a.target).unwrap_or_default();
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let supplied = self
+                    .providers
+                    .iter_mut()
+                    .enumerate()
+                    .find_map(|(i, provider)| Some((i, provider.choices(kind, "", &cx)?)));
+                supplier = supplied.as_ref().map(|(i, _)| *i);
+                supplied.map_or_else(Vec::new, |(_, choices)| choices)
+            }
+            Target::Window(_) => match (&self.compositor, action) {
+                (Some(compositor), MOVE_TO_WORKSPACE) => compositor
+                    .workspaces()
+                    .into_iter()
+                    .map(|workspace| Choice {
+                        key: workspace.id.to_string(),
+                        title: workspace.label,
+                        detail: workspace.output,
+                    })
+                    .collect(),
+                (Some(compositor), MOVE_TO_MONITOR) => compositor
+                    .outputs()
+                    .into_iter()
+                    .map(|output| Choice {
+                        key: output.name.clone(),
+                        title: output.name,
+                        detail: output.description,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
             Target::Provider { provider, key } => {
                 let cx = Context {
                     config: &self.config,
@@ -1056,16 +1214,50 @@ impl Flint {
                     .get_mut(provider)
                     .map_or_else(Vec::new, |provider| provider.targets(&key, action, &cx))
             }
+            Target::Text(text) => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                crate::text::targets(&mut self.providers, &text, action, &cx)
+            }
         };
+        let mut choices = choices;
+        // The targets picked before for this kind of row lead, most used first.
+        if let Some(scope) = aim_scope(row, action).filter(|_| supplier.is_none()) {
+            let used = |choice: &Choice| self.usage.aimed(&scope, &choice.key);
+            choices.sort_by(|a, b| used(b).total_cmp(&used(a)));
+        }
         self.aim = Some(Aim {
             action,
             choices,
+            supplier,
             query: String::new(),
             selected: 0,
         });
         self.pane = Pane::Target;
         self.list_open = true;
         self.just_emptied = false;
+    }
+
+    /// Asks the provider that supplies the targets for the ones matching what was typed.
+    fn supply_choices(&mut self) {
+        let Some(aim) = &mut self.aim else {
+            return;
+        };
+        let kind = self
+            .rows
+            .get(self.selected)
+            .and_then(|row| row.actions.iter().find(|a| a.id == aim.action))
+            .and_then(|action| action.target);
+        let provider = aim.supplier.and_then(|i| self.providers.get_mut(i));
+        if let (Some(kind), Some(provider)) = (kind, provider) {
+            let cx = Context {
+                config: &self.config,
+                compositor: self.compositor.as_ref(),
+            };
+            aim.choices = provider.choices(kind, &aim.query, &cx).unwrap_or_default();
+        }
     }
 
     /// Back from the target tile to the action it belongs to.
@@ -1081,7 +1273,7 @@ impl Flint {
             return Vec::new();
         };
         let query = aim.query.trim();
-        if query.is_empty() {
+        if query.is_empty() || aim.supplier.is_some() {
             return aim.choices.iter().collect();
         }
         let mut matcher = Matcher::new(query);
@@ -1127,9 +1319,12 @@ impl Flint {
                 }
                 Task::none()
             }
+            Effect::Screenshot(kind) => self.screenshot(kind),
+            Effect::Browse => self.step_in(),
             Effect::Query(query) => {
                 self.clear_preview();
                 self.reset_tiles();
+                self.levels.clear();
                 self.query = query;
                 self.just_emptied = false;
                 self.selected = 0;
@@ -1141,11 +1336,97 @@ impl Flint {
                     operation::move_cursor_to_end(INPUT_ID),
                 ])
             }
-            Effect::Screenshot(kind) => self.screenshot(kind),
         }
     }
 
+    /// Whether the Right arrow has a row to step into. A grid uses the arrows to move.
+    fn can_step_in(&self) -> bool {
+        self.pane == Pane::Subject
+            && self.layout() == Layout::List
+            && self.rows.get(self.selected).is_some_and(|row| row.enter)
+    }
+
+    /// Lists what is inside the selected row, with an empty filter.
+    fn step_in(&mut self) -> Task<Message> {
+        let Some(row) = self.rows.get(self.selected).filter(|row| row.enter) else {
+            return Task::none();
+        };
+        let Target::Provider { provider, key } = row.target.clone() else {
+            return Task::none();
+        };
+        let level = Level {
+            provider,
+            key,
+            title: row.title.clone(),
+            query: std::mem::take(&mut self.query),
+            selected: (row.id.clone(), self.selected),
+            scroll: self.scroll,
+            list_open: self.list_open,
+        };
+        self.clear_preview();
+        self.set_pane(Pane::Subject);
+        self.levels.push(level);
+        self.list_open = true;
+        self.selected = 0;
+        self.scroll = 0;
+        self.slide = None;
+        self.refresh();
+        operation::focus(INPUT_ID)
+    }
+
+    /// Back to the list the innermost level was entered from, as it was left.
+    fn step_out(&mut self) -> Task<Message> {
+        if let Some(level) = self.levels.pop() {
+            self.clear_preview();
+            self.set_pane(Pane::Subject);
+            self.restore(level);
+            self.refresh();
+        }
+        Task::batch([
+            operation::focus(INPUT_ID),
+            operation::move_cursor_to_end(INPUT_ID),
+        ])
+    }
+
+    /// Puts back what `level` replaced; the caller refreshes the rows.
+    fn restore(&mut self, level: Level) {
+        self.query = level.query;
+        self.selected = level.selected.1;
+        self.scroll = level.scroll;
+        self.list_open = level.list_open || self.list_pinned();
+        self.reselect = Some(level.selected.0);
+        self.just_emptied = false;
+        self.slide = None;
+    }
+
     fn refresh(&mut self) {
+        // A level whose row is gone falls back to the one around it.
+        while let Some(level) = self.levels.last() {
+            let cx = Context {
+                config: &self.config,
+                compositor: self.compositor.as_ref(),
+            };
+            let rows = self.providers.get_mut(level.provider).and_then(|provider| {
+                providers::rank_children(
+                    level.provider,
+                    provider.as_mut(),
+                    &level.key,
+                    &self.query,
+                    &self.usage,
+                    &cx,
+                )
+            });
+            if let Some(rows) = rows {
+                self.rows = rows;
+                self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+                self.keep_selection_visible();
+                self.sync_preview();
+                return;
+            }
+            if let Some(level) = self.levels.pop() {
+                self.restore(level);
+            }
+        }
         let cx = Context {
             config: &self.config,
             compositor: self.compositor.as_ref(),
@@ -1167,6 +1448,13 @@ impl Flint {
                 &cx,
             )
         };
+        if let Some(at) = self
+            .reselect
+            .take()
+            .and_then(|id| self.rows.iter().position(|row| row.id == id))
+        {
+            self.selected = at;
+        }
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.keep_selection_visible();
         self.sync_preview();
@@ -1174,6 +1462,7 @@ impl Flint {
 
     /// Back to the subject tile, with the list as the current mode wants it.
     fn reset_tiles(&mut self) {
+        self.levels.clear();
         self.set_pane(Pane::Subject);
         self.list_open = self.list_pinned();
     }
@@ -1188,7 +1477,7 @@ impl Flint {
 
     /// Inside a mode you pick by looking, so its list always shows.
     fn list_pinned(&self) -> bool {
-        self.mode.is_some()
+        self.mode.is_some() || !self.levels.is_empty()
     }
 
     /// The selected row's actions that match what was typed into the action tile, best first.
@@ -1230,6 +1519,9 @@ impl Flint {
     }
 
     fn layout(&self) -> Layout {
+        if !self.levels.is_empty() {
+            return Layout::List;
+        }
         self.mode
             .and_then(|index| self.providers.get(index))
             .and_then(|provider| provider.mode())
@@ -1510,6 +1802,12 @@ impl Flint {
                     hints = hints.push(self.hint(shortcut.label(), label, p));
                 }
                 hints = hints.push(self.hint("Tab", "Actions", p));
+                if self.can_step_in() {
+                    hints = hints.push(self.hint("→", "Step in", p));
+                }
+                if !self.levels.is_empty() {
+                    hints = hints.push(self.hint("←", "Back", p));
+                }
             }
             if !self.list_open {
                 hints = hints.push(self.hint("↓", "List", p));
@@ -1576,16 +1874,19 @@ impl Flint {
         };
         let line: Element<'_, Message> = if focused {
             let placeholder = match pane {
-                Pane::Subject => self
-                    .mode
-                    .and_then(|index| self.providers.get(index))
-                    .and_then(|provider| provider.mode())
-                    .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
-                        mode.placeholder.unwrap_or(mode.label)
-                    }),
+                Pane::Subject => match self.levels.last() {
+                    Some(level) => std::borrow::Cow::Borrowed(level.title.as_str()),
+                    None => self
+                        .mode
+                        .and_then(|index| self.providers.get(index))
+                        .and_then(|provider| provider.mode())
+                        .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
+                            mode.placeholder.unwrap_or(mode.label)
+                        }),
+                },
                 Pane::Action | Pane::Target => std::borrow::Cow::Borrowed(""),
             };
-            text_input(&placeholder, typed)
+            let input = text_input(&placeholder, typed)
                 .id(INPUT_ID)
                 .on_input(Message::Query)
                 .size(13)
@@ -1601,8 +1902,8 @@ impl Flint {
                         a: 0.35,
                         ..p.accent
                     },
-                })
-                .into()
+                });
+            caret::watch(input, typed, &self.caret).into()
         } else {
             text(typed)
                 .size(13)
@@ -1931,7 +2232,7 @@ impl Flint {
             .size(12)
             .color(p.dim(if selected { 0.8 } else { 0.4 }));
 
-        let content = row![
+        let mut content = row![
             icon,
             // Long titles are clipped rather than squeezing the detail out entirely.
             container(title)
@@ -1942,6 +2243,14 @@ impl Flint {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
+        if row.enter {
+            content =
+                content.push(
+                    text("›")
+                        .size(16)
+                        .color(p.dim(if selected { 0.8 } else { 0.4 })),
+                );
+        }
 
         mouse_area(
             container(content)

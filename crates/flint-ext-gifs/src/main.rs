@@ -455,6 +455,14 @@ impl Extension for Gifs {
         Effect::Stay
     }
 
+    fn run_on_text(&mut self, _action: &str, text: &str, _target: Option<&str>) -> Effect {
+        self.state
+            .lock()
+            .expect("KLIPY state lock poisoned")
+            .remembered_query = Some(text.trim().to_owned());
+        Effect::Enter
+    }
+
     fn run_action(&mut self, key: &str, action: &str) -> Effect {
         if let Some(query) = key.strip_prefix("search:") {
             self.state
@@ -1483,6 +1491,16 @@ mod tests {
         let search = &gifs.query("gif cat", false)[0];
         assert_eq!(search.actions, [Action::new("search", "Search")]);
         assert_eq!(gifs.run_action(&search.key, "search"), Effect::Enter);
+        assert_eq!(
+            gifs.state.lock().unwrap().remembered_query.as_deref(),
+            Some("cat")
+        );
+    }
+
+    #[test]
+    fn typed_text_enters_the_mode_searching_for_it() {
+        let mut gifs = Gifs::default();
+        assert_eq!(gifs.run_on_text("search", " cat ", None), Effect::Enter);
         assert_eq!(
             gifs.state.lock().unwrap().remembered_query.as_deref(),
             Some("cat")

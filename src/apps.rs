@@ -9,6 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// Icons are rasterized once at index time to this many pixels per side.
 pub const ICON_PX: u32 = 56;
@@ -34,7 +35,26 @@ const TERMINALS: &[(&str, &[&str])] = &[
     ("xterm", &["-e"]),
 ];
 
-#[derive(Debug, Clone)]
+/// Where a command line takes the file to open, and whether as a `file://` URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSlot {
+    /// Index in the arguments the file is inserted at.
+    at: usize,
+    url: bool,
+    /// Byte offset in that argument for a code inside one, as in `--file=%f`.
+    within: Option<usize>,
+}
+
+/// One `[Desktop Action …]` of an app, e.g. "New Private Window".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopAction {
+    /// `action:` and its name in the `Actions` key; the same across restarts.
+    pub id: &'static str,
+    pub name: &'static str,
+    exec: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct App {
     /// Desktop file id without the `.desktop` suffix, e.g. `org.mozilla.firefox`.
     pub id: String,
@@ -49,12 +69,40 @@ pub struct App {
     pub icon: Option<image::Handle>,
     /// Command line with desktop-entry field codes already removed.
     pub exec: Vec<String>,
+    /// Where `exec` had its `%f %F %u %U`, if anywhere.
+    pub file_slot: Option<FileSlot>,
+    /// What the entry's `MimeType` key says it opens.
+    pub mime_types: Vec<String>,
+    pub actions: Vec<DesktopAction>,
     pub terminal: bool,
+}
+
+impl App {
+    /// Whether the app says it takes files, by a field code or a `MimeType` key.
+    pub fn opens_files(&self) -> bool {
+        self.file_slot.is_some() || !self.mime_types.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct AppIndex {
     pub apps: Vec<App>,
+    pub mime: MimeTypes,
+}
+
+/// The index as of the last scan, for providers that aim their rows at apps.
+static CURRENT: RwLock<Option<Arc<AppIndex>>> = RwLock::new(None);
+
+pub fn current() -> Arc<AppIndex> {
+    CURRENT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_default()
+}
+
+pub fn set_current(index: Arc<AppIndex>) {
+    *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = Some(index);
 }
 
 impl AppIndex {
@@ -71,7 +119,32 @@ impl AppIndex {
             .zip(icons)
             .map(|(entry, icon)| App { icon, ..entry.app })
             .collect();
-        Self { apps }
+        Self {
+            apps,
+            mime: MimeTypes::load(&data_dirs()),
+        }
+    }
+
+    /// Apps to open `path` with, as indices into [`Self::apps`]: the ones that name its
+    /// type first, closest type first, then every other app that takes files.
+    pub fn openers(&self, path: &str, dir: bool) -> Vec<usize> {
+        let types = self.mime.of(path, dir);
+        let rank = |app: &App| {
+            types
+                .iter()
+                .position(|mime| app.mime_types.iter().any(|m| m == mime))
+                .unwrap_or(types.len())
+        };
+        let mut apps: Vec<(usize, usize)> = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| app.opens_files())
+            .map(|(i, app)| (rank(app), i))
+            .collect();
+        // Stable: apps are already in name order.
+        apps.sort_by_key(|(rank, _)| *rank);
+        apps.into_iter().map(|(_, i)| i).collect()
     }
 
     /// Finds the app that owns a window `app_id` (desktop id, then `StartupWMClass`,
@@ -89,7 +162,48 @@ impl AppIndex {
 
 /// Starts the app detached from flint, so it outlives the daemon.
 pub fn launch(app: &App, config: &Config) -> io::Result<()> {
-    if app.exec.is_empty() {
+    run(app, &app.exec, config)
+}
+
+/// Starts one of the app's [`DesktopAction`]s.
+pub fn launch_action(app: &App, action: &str, config: &Config) -> io::Result<()> {
+    match app.actions.iter().find(|a| a.id == action) {
+        Some(action) => run(app, &action.exec, config),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no action {action}", app.id),
+        )),
+    }
+}
+
+/// Starts the app on a file. One without a place for files gets the path as its last
+/// argument.
+pub fn launch_with_file(app: &App, file: &str, config: &Config) -> io::Result<()> {
+    run(app, &with_file(&app.exec, app.file_slot, file), config)
+}
+
+fn with_file(exec: &[String], slot: Option<FileSlot>, file: &str) -> Vec<String> {
+    let mut exec = exec.to_vec();
+    let Some(slot) = slot else {
+        if !exec.is_empty() {
+            exec.push(file.to_owned());
+        }
+        return exec;
+    };
+    let file = if slot.url {
+        file_uri(file)
+    } else {
+        file.to_owned()
+    };
+    match slot.within {
+        Some(offset) => exec[slot.at].insert_str(offset, &file),
+        None => exec.insert(slot.at, file),
+    }
+    exec
+}
+
+fn run(app: &App, exec: &[String], config: &Config) -> io::Result<()> {
+    if exec.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} has no command to run", app.id),
@@ -108,7 +222,7 @@ pub fn launch(app: &App, config: &Config) -> io::Result<()> {
             )
         })?;
     }
-    argv.extend(app.exec.iter().cloned());
+    argv.extend(exec.iter().cloned());
     spawn_detached(&argv, app.path.as_deref())
 }
 
@@ -234,6 +348,12 @@ struct Entry {
 
 /// `applications` directories in XDG precedence order, most important first.
 fn application_dirs() -> Vec<PathBuf> {
+    let dirs = data_dirs().into_iter();
+    dirs.map(|d| d.join("applications")).collect()
+}
+
+/// XDG data directories, most important first.
+fn data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = dirs::data_dir() {
         dirs.push(home);
@@ -250,7 +370,7 @@ fn application_dirs() -> Vec<PathBuf> {
     );
     let mut seen = HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
-    dirs.into_iter().map(|d| d.join("applications")).collect()
+    dirs
 }
 
 /// Reads the entries of `dirs`. The first directory that has a desktop id wins, even
@@ -307,7 +427,7 @@ fn collect_desktop_files(root: &Path, dir: &Path, depth: u32, out: &mut Vec<(Str
     }
 }
 
-/// The `[Desktop Entry]` group of a desktop file, values still escaped.
+/// One group of a desktop file, values still escaped.
 struct Group<'a> {
     keys: HashMap<&'a str, &'a str>,
 }
@@ -315,14 +435,14 @@ struct Group<'a> {
 impl<'a> Group<'a> {
     /// Lenient on purpose: unknown groups, comments and malformed lines are skipped
     /// rather than rejecting the file.
-    fn parse(text: &'a str) -> Option<Self> {
+    fn parse(text: &'a str, header: &str) -> Option<Self> {
         let mut keys = HashMap::new();
         let mut in_group = false;
         let mut found = false;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('[') {
-                in_group = line == "[Desktop Entry]";
+                in_group = line == header;
                 found |= in_group;
             } else if in_group
                 && !line.starts_with('#')
@@ -442,7 +562,7 @@ fn split_list(value: &str) -> Vec<String> {
 
 /// Parses one desktop entry, returning `None` when it must not be shown.
 fn parse_entry(id: &str, path: &Path, text: &str, env: &Env) -> Option<Entry> {
-    let group = Group::parse(text)?;
+    let group = Group::parse(text, "[Desktop Entry]")?;
     if group.string("Type").as_deref() != Some("Application")
         || group.bool("NoDisplay")
         || group.bool("Hidden")
@@ -470,7 +590,22 @@ fn parse_entry(id: &str, path: &Path, text: &str, env: &Env) -> Option<Entry> {
     }
     let name = group.localized("Name", &env.locales)?;
     let icon = group.localized("Icon", &env.locales);
-    let exec = parse_exec(&group.string("Exec")?, &name, icon.as_deref(), path)?;
+    let (exec, file_slot) = parse_exec(&group.string("Exec")?, &name, icon.as_deref(), path)?;
+    let actions = group
+        .list("Actions")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| {
+            let group = Group::parse(text, &format!("[Desktop Action {id}]"))?;
+            let name = group.localized("Name", &env.locales)?;
+            let (exec, _) = parse_exec(&group.string("Exec")?, &name, icon.as_deref(), path)?;
+            Some(DesktopAction {
+                id: crate::extensions::intern(format!("action:{id}")),
+                name: crate::extensions::intern(name),
+                exec,
+            })
+        })
+        .collect();
     Some(Entry {
         app: App {
             id: id.to_owned(),
@@ -487,6 +622,9 @@ fn parse_entry(id: &str, path: &Path, text: &str, env: &Env) -> Option<Entry> {
                 .map(PathBuf::from),
             icon: None,
             exec,
+            file_slot,
+            mime_types: group.list("MimeType").unwrap_or_default(),
+            actions,
             terminal: group.bool("Terminal"),
             name,
         },
@@ -494,12 +632,27 @@ fn parse_entry(id: &str, path: &Path, text: &str, env: &Env) -> Option<Entry> {
     })
 }
 
-/// Splits an `Exec` value into arguments and removes its field codes: flint never passes
-/// files or URLs, so `%f %F %u %U` and the deprecated codes vanish, while `%i`, `%c` and
-/// `%k` expand to the icon, name and desktop file. `None` when no command is left.
-fn parse_exec(exec: &str, name: &str, icon: Option<&str>, path: &Path) -> Option<Vec<String>> {
+/// Splits an `Exec` value into arguments and removes its field codes: the first of
+/// `%f %F %u %U` standing alone is remembered as the place for a file, the deprecated
+/// codes vanish, and `%i`, `%c` and `%k` expand to the icon, name and desktop file. `None`
+/// when no command is left.
+fn parse_exec(
+    exec: &str,
+    name: &str,
+    icon: Option<&str>,
+    path: &Path,
+) -> Option<(Vec<String>, Option<FileSlot>)> {
     let mut args = Vec::new();
+    let mut slot = None;
     for arg in split_exec(exec)? {
+        if let "%f" | "%F" | "%u" | "%U" = arg.as_str() {
+            slot = slot.or(Some(FileSlot {
+                at: args.len(),
+                url: arg.eq_ignore_ascii_case("%u"),
+                within: None,
+            }));
+            continue;
+        }
         if arg == "%i" {
             if let Some(icon) = icon {
                 args.push("--icon".to_owned());
@@ -512,6 +665,7 @@ fn parse_exec(exec: &str, name: &str, icon: Option<&str>, path: &Path) -> Option
             continue;
         }
         let mut expanded = String::new();
+        let mut within = None;
         let mut chars = arg.chars();
         while let Some(c) = chars.next() {
             if c != '%' {
@@ -522,14 +676,117 @@ fn parse_exec(exec: &str, name: &str, icon: Option<&str>, path: &Path) -> Option
                 Some('%') => expanded.push('%'),
                 Some('c') => expanded.push_str(name),
                 Some('k') => expanded.push_str(&path.to_string_lossy()),
+                Some(code @ ('f' | 'F' | 'u' | 'U')) if slot.is_none() && within.is_none() => {
+                    within = Some((expanded.len(), code.eq_ignore_ascii_case(&'u')));
+                }
                 _ => {}
             }
         }
-        if !expanded.is_empty() {
+        if let Some((offset, url)) = within {
+            slot = Some(FileSlot {
+                at: args.len(),
+                url,
+                within: Some(offset),
+            });
+        }
+        if !expanded.is_empty() || within.is_some() {
             args.push(expanded);
         }
     }
-    (!args.is_empty()).then_some(args)
+    (!args.is_empty()).then_some((args, slot))
+}
+
+pub(crate) fn file_uri(path: &str) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                uri.push(byte as char);
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+/// File types by name, from the shared MIME database.
+#[derive(Debug, Clone, Default)]
+pub struct MimeTypes {
+    /// Lowercase file name, or its ending from a dot on (`.tar.gz`), to its type.
+    names: HashMap<String, String>,
+    /// A type to the types it is a kind of.
+    parents: HashMap<String, Vec<String>>,
+}
+
+impl MimeTypes {
+    fn load(data_dirs: &[PathBuf]) -> Self {
+        let mut types = Self::default();
+        for dir in data_dirs {
+            let read = |file: &str| std::fs::read_to_string(dir.join("mime").join(file));
+            types.add(
+                &read("globs2").unwrap_or_default(),
+                &read("subclasses").unwrap_or_default(),
+            );
+        }
+        types
+    }
+
+    /// Adds a `globs2` and a `subclasses` file. What was added before wins, and so does
+    /// the first of two lines for one name: `globs2` lists the heaviest first.
+    fn add(&mut self, globs: &str, subclasses: &str) {
+        for line in globs.lines() {
+            let mut fields = line.split(':');
+            let (Some(_weight), Some(mime), Some(glob)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let name = glob.strip_prefix('*').unwrap_or(glob);
+            if line.starts_with('#') || name.is_empty() || name.contains(['*', '?', '[']) {
+                continue;
+            }
+            self.names
+                .entry(name.to_lowercase())
+                .or_insert_with(|| mime.to_owned());
+        }
+        for line in subclasses.lines() {
+            if let Some((mime, parent)) = line.split_once(' ') {
+                let parents = self.parents.entry(mime.to_owned()).or_default();
+                if !parents.iter().any(|p| p == parent) {
+                    parents.push(parent.to_owned());
+                }
+            }
+        }
+    }
+
+    /// The type of `path` going by its name alone, then what that is a kind of, closest
+    /// first. Empty when the name says nothing.
+    fn of(&self, path: &str, dir: bool) -> Vec<String> {
+        if dir {
+            return vec!["inode/directory".to_owned()];
+        }
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        let endings = name.match_indices('.').map(|(at, _)| &name[at..]);
+        let Some(mime) = std::iter::once(name.as_str())
+            .chain(endings)
+            .find_map(|name| self.names.get(name))
+        else {
+            return Vec::new();
+        };
+        let mut types = vec![mime.clone()];
+        let mut at = 0;
+        while at < types.len() {
+            let parents = self.parents.get(&types[at]).into_iter().flatten().cloned();
+            let text = (types[at].starts_with("text/")).then(|| "text/plain".to_owned());
+            for parent in parents.chain(text) {
+                if !types.contains(&parent) {
+                    types.push(parent);
+                }
+            }
+            at += 1;
+        }
+        types
+    }
 }
 
 /// Splits an `Exec` value following the quoting rules of the desktop entry spec. `None`
@@ -819,7 +1076,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn env(locales: &[&str], desktops: &[&str]) -> Env {
@@ -839,9 +1096,15 @@ mod tests {
         parse_entry("test", path, &text, env)
     }
 
+    /// The app a desktop file makes, for tests elsewhere.
+    pub(crate) fn entry(id: &str, text: &str) -> App {
+        let path = Path::new("/usr/share/applications/test.desktop");
+        parse_entry(id, path, text, &env(&[], &[])).unwrap().app
+    }
+
     fn exec(exec: &str) -> Option<Vec<String>> {
         let path = Path::new("/usr/share/applications/test.desktop");
-        parse_exec(exec, "Test App", Some("test-icon"), path)
+        parse_exec(exec, "Test App", Some("test-icon"), path).map(|(args, _)| args)
     }
 
     struct TempDir(PathBuf);
@@ -881,6 +1144,121 @@ mod tests {
     }
 
     #[test]
+    fn a_file_goes_where_the_field_code_was() {
+        let path = Path::new("/x.desktop");
+        let command = |exec: &str, file: &str| {
+            let (args, slot) = parse_exec(exec, "n", None, path).unwrap();
+            with_file(&args, slot, file)
+        };
+        assert_eq!(
+            command("mpv --player-operation-mode=pseudo-gui -- %F", "/a b.mkv"),
+            [
+                "mpv",
+                "--player-operation-mode=pseudo-gui",
+                "--",
+                "/a b.mkv"
+            ]
+        );
+        assert_eq!(
+            command("firefox %u --name fx", "/a b.pdf"),
+            ["firefox", "file:///a%20b.pdf", "--name", "fx"]
+        );
+        assert_eq!(
+            command("app --file=%f --name=%c", "/a b"),
+            ["app", "--file=/a b", "--name=n"]
+        );
+        // Only the first code is a place for the file.
+        assert_eq!(command("app %f %U", "/a"), ["app", "/a"]);
+        // No code: the file goes last.
+        assert_eq!(command("app --flag", "/a"), ["app", "--flag", "/a"]);
+    }
+
+    #[test]
+    fn reads_desktop_actions() {
+        let body = "Exec=fx %u\nActions=new-window;private;broken;missing;\nMimeType=text/html;image/png;\n\
+            [Desktop Action new-window]\nName=New Window\nName[de]=Neues Fenster\nExec=fx --new-window %u\n\
+            [Desktop Action private]\nName=New Private Window\nExec=fx --private-window\n\
+            [Desktop Action broken]\nName=No command\n\
+            [Desktop Action unlisted]\nName=Unlisted\nExec=fx --unlisted";
+        let app = parse_with(body, &env(&["de_DE"], &["niri"])).unwrap().app;
+        assert_eq!(app.exec, ["fx"]);
+        assert_eq!(app.mime_types, ["text/html", "image/png"]);
+        assert!(app.opens_files());
+        let actions: Vec<(&str, &str, &[String])> = app
+            .actions
+            .iter()
+            .map(|a| (a.id, a.name, a.exec.as_slice()))
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (
+                    "action:new-window",
+                    "Neues Fenster",
+                    &["fx".to_owned(), "--new-window".to_owned()][..]
+                ),
+                (
+                    "action:private",
+                    "New Private Window",
+                    &["fx".to_owned(), "--private-window".to_owned()][..]
+                ),
+            ]
+        );
+        assert!(!parse("Exec=steam").unwrap().app.opens_files());
+    }
+
+    #[test]
+    fn apps_that_name_the_type_come_first() {
+        let mut mime = MimeTypes::default();
+        mime.add(
+            "# comment\n60:text/rust:*.rs\n50:application/pdf:*.pdf\n50:text/x-makefile:makefile\n\
+             50:application/x-compressed-tar:*.tar.gz\n50:application/gzip:*.gz\n50:text/x-readme:readme*\n",
+            "application/x-compressed-tar application/gzip\n",
+        );
+        assert_eq!(mime.of("/src/Main.RS", false), ["text/rust", "text/plain"]);
+        assert_eq!(
+            mime.of("/src/Makefile", false),
+            ["text/x-makefile", "text/plain"]
+        );
+        assert_eq!(
+            mime.of("/a.tar.gz", false),
+            ["application/x-compressed-tar", "application/gzip"]
+        );
+        assert_eq!(mime.of("/src", true), ["inode/directory"]);
+        assert!(mime.of("/README", false).is_empty());
+
+        let app = |id: &str, mime_types: &[&str], slot: bool| App {
+            id: id.into(),
+            mime_types: mime_types.iter().map(|m| m.to_string()).collect(),
+            file_slot: slot.then_some(FileSlot {
+                at: 1,
+                url: false,
+                within: None,
+            }),
+            ..App::default()
+        };
+        let index = AppIndex {
+            apps: vec![
+                app("archiver", &["application/gzip"], true),
+                app("editor", &["text/plain"], true),
+                app("game", &[], false),
+                app("ide", &["text/rust"], true),
+                app("player", &[], true),
+            ],
+            mime,
+        };
+        let ids = |path: &str, dir: bool| -> Vec<&str> {
+            let apps = index.openers(path, dir).into_iter();
+            apps.map(|i| index.apps[i].id.as_str()).collect()
+        };
+        assert_eq!(ids("/a.rs", false), ["ide", "editor", "archiver", "player"]);
+        assert_eq!(
+            ids("/a.bin", false),
+            ["archiver", "editor", "ide", "player"]
+        );
+    }
+
+    #[test]
     fn expands_icon_name_and_location_codes() {
         assert_eq!(
             exec("app %i --title %c --from=%k").unwrap(),
@@ -894,7 +1272,7 @@ mod tests {
             ]
         );
         let path = Path::new("/x.desktop");
-        assert_eq!(parse_exec("app %i", "n", None, path).unwrap(), ["app"]);
+        assert_eq!(parse_exec("app %i", "n", None, path).unwrap().0, ["app"]);
     }
 
     #[test]
@@ -1056,6 +1434,7 @@ mod tests {
             icon: None,
             exec: Vec::new(),
             terminal: false,
+            ..App::default()
         };
         let index = AppIndex {
             apps: vec![
@@ -1064,6 +1443,7 @@ mod tests {
                 app("code", Some("Code")),
                 app("steam", Some("steam_app")),
             ],
+            ..AppIndex::default()
         };
         let id = |app_id: &str| index.by_app_id(app_id).map(|a| a.id.as_str());
         assert_eq!(id("org.mozilla.Firefox"), Some("org.mozilla.firefox"));
@@ -1198,6 +1578,7 @@ mod tests {
                 out.to_string_lossy().into_owned(),
             ],
             terminal: false,
+            ..App::default()
         };
         launch(&app, &Config::default()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
