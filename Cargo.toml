@@ -9,6 +9,7 @@ freedesktop-desktop-entry = "0.8.4"
 freedesktop-icons = "0.4.0"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "thread-pool", "advanced", "wayland"] }
 iced_layershell = "0.19"
+libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 niri-ipc = "26.4"
 nucleo-matcher = "0.3.1"
