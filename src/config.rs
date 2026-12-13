@@ -19,6 +19,8 @@ pub struct Config {
     /// Panel width in logical pixels.
     pub width: f32,
     pub max_results: usize,
+    /// Fade the launcher in and slide the selection between rows.
+    pub animations: bool,
     /// Terminal used for `Terminal=true` desktop entries, e.g. `"alacritty -e"`.
     pub terminal: Option<String>,
     /// Icon theme name; when unset the GTK theme, then common themes, are tried.
@@ -32,6 +34,7 @@ impl Default for Config {
             accent: "#7fc8ff".into(),
             width: 640.0,
             max_results: 8,
+            animations: true,
             terminal: None,
             icon_theme: None,
         }
