@@ -300,6 +300,8 @@ impl ExtensionProvider {
             .as_ref()
             .and_then(Host::snapshot)
             .and_then(|snapshot| find_item(snapshot.items, item_key))
+            // A row stepped into may be hidden by what is typed outside it.
+            .or_else(|| find_item(self.entered.values().cloned().collect(), item_key))
         else {
             self.armed = None;
             return Effect::Hide;
