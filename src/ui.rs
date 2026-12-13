@@ -1,5 +1,6 @@
 //! The resident daemon: owns the app index and shows the launcher surface on demand.
 
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,6 +66,8 @@ const SELECTION_SLIDE: Duration = Duration::from_millis(70);
 /// Time given to the compositor to take the launcher off screen before a capture.
 const HIDE_SETTLE: Duration = Duration::from_millis(80);
 const MAX_PREVIEW_FRAMES: usize = 150;
+/// Decoded frames kept per preview; a longer animation loops over what fits.
+const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 
 const INTER: Font = Font::with_name("Inter");
 const INTER_SEMIBOLD: Font = Font {
@@ -145,9 +148,6 @@ struct PreviewReady {
 }
 
 struct AnimatedPreview {
-    key: String,
-    path: PathBuf,
-    generation: u64,
     frames: Vec<image::Handle>,
     delays: Vec<Duration>,
     minimum_delay: Duration,
@@ -159,6 +159,9 @@ struct PreviewTickData {
     generation: u64,
     delay: Duration,
 }
+
+/// A grid cell's animation: the provider row it belongs to and the file it plays.
+type PreviewKey = (String, PathBuf);
 
 static PREVIEW_RECEIVER: Mutex<Option<UnboundedReceiver<PreviewReady>>> = Mutex::new(None);
 
@@ -228,8 +231,9 @@ struct Flint {
     mode: Option<usize>,
     preview_notify: PreviewNotify,
     preview_generation: u64,
-    preview_loading: Option<(String, PathBuf, u64)>,
-    preview: Option<AnimatedPreview>,
+    preview_loading: HashSet<PreviewKey>,
+    /// Animations of the grid cells in view.
+    previews: HashMap<PreviewKey, AnimatedPreview>,
 
     /// The launcher surface, when shown.
     window: Option<window::Id>,
@@ -280,8 +284,8 @@ impl Flint {
             mode: None,
             preview_notify,
             preview_generation: 0,
-            preview_loading: None,
-            preview: None,
+            preview_loading: HashSet::new(),
+            previews: HashMap::new(),
             window: None,
             selector: None,
             windows: Vec::new(),
@@ -332,14 +336,16 @@ impl Flint {
             if self.animating() {
                 subscriptions.push(window::frames().map(Message::Frame));
             }
-            if let Some(preview) = self
-                .preview
-                .as_ref()
+            if let Some(delay) = self
+                .previews
+                .values()
                 .filter(|preview| preview.frames.len() > 1)
+                .map(|preview| preview.minimum_delay)
+                .min()
             {
                 let data = PreviewTickData {
-                    generation: preview.generation,
-                    delay: preview.minimum_delay,
+                    generation: self.preview_generation,
+                    delay,
                 };
                 subscriptions.push(
                     Subscription::run_with(data, preview_ticks)
@@ -593,45 +599,24 @@ impl Flint {
                 Task::none()
             }
             Message::PreviewReady(ready) => {
-                let selected_matches = self
-                    .selected_preview()
-                    .is_some_and(|(key, path)| key == ready.key && path == ready.path);
-                let loading_matches =
-                    self.preview_loading
-                        .as_ref()
-                        .is_some_and(|(key, path, generation)| {
-                            key == &ready.key
-                                && path == &ready.path
-                                && *generation == ready.generation
-                        });
-                if self.window.is_some()
-                    && self.layout() == Layout::Grid
-                    && self.preview_generation == ready.generation
-                    && selected_matches
-                    && loading_matches
+                let key = (ready.key, ready.path);
+                if self.preview_generation == ready.generation && self.preview_loading.remove(&key)
                 {
-                    self.preview_loading = None;
                     self.now = Instant::now();
-                    self.preview = Some(AnimatedPreview {
-                        key: ready.key,
-                        path: ready.path,
-                        generation: ready.generation,
-                        frames: ready.frames,
-                        delays: ready.delays,
-                        minimum_delay: ready.minimum_delay,
-                        started_at: self.now,
-                    });
+                    self.previews.insert(
+                        key,
+                        AnimatedPreview {
+                            frames: ready.frames,
+                            delays: ready.delays,
+                            minimum_delay: ready.minimum_delay,
+                            started_at: self.now,
+                        },
+                    );
                 }
                 Task::none()
             }
             Message::PreviewTick(generation, now) => {
-                let accepted = self.window.is_some()
-                    && self.layout() == Layout::Grid
-                    && self
-                        .preview
-                        .as_ref()
-                        .is_some_and(|preview| preview.generation == generation);
-                if accepted {
+                if self.window.is_some() && self.preview_generation == generation {
                     self.now = now;
                 }
                 Task::none()
@@ -979,66 +964,67 @@ impl Flint {
             .map_or(Layout::List, |mode| mode.layout)
     }
 
-    fn selected_preview(&self) -> Option<(String, PathBuf)> {
-        let row = self.rows.get(self.selected)?;
-        let Target::Provider { key, .. } = &row.target else {
-            return None;
-        };
-        Some((key.clone(), row.preview.clone()?))
+    /// The animations the grid cells in view want to play.
+    fn visible_previews(&self) -> HashSet<PreviewKey> {
+        if self.window.is_none() || self.layout() != Layout::Grid {
+            return HashSet::new();
+        }
+        let metrics = grid_metrics(self.config.width, self.config.max_results);
+        self.rows
+            .iter()
+            .skip(self.scroll * metrics.columns)
+            .take(metrics.visible_rows * metrics.columns)
+            .filter_map(|row| {
+                let Target::Provider { key, .. } = &row.target else {
+                    return None;
+                };
+                let path = row.preview.clone().filter(|path| path.is_absolute())?;
+                Some((key.clone(), path))
+            })
+            .collect()
     }
 
     fn clear_preview(&mut self) {
-        if self.preview.is_some() || self.preview_loading.is_some() {
+        if !self.previews.is_empty() || !self.preview_loading.is_empty() {
             self.preview_generation = self.preview_generation.wrapping_add(1);
         }
-        self.preview = None;
-        self.preview_loading = None;
+        self.previews.clear();
+        self.preview_loading.clear();
     }
 
+    /// Decodes the animations that came into view and drops the ones that left it.
     fn sync_preview(&mut self) {
-        let candidate = if self.window.is_some() && self.layout() == Layout::Grid {
-            self.selected_preview()
-        } else {
-            None
-        };
-        let Some((key, path)) = candidate.filter(|(_, path)| path.is_absolute()) else {
+        let wanted = self.visible_previews();
+        if wanted.is_empty() {
             self.clear_preview();
             return;
-        };
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|preview| preview.key == key && preview.path == path)
-            || self
-                .preview_loading
-                .as_ref()
-                .is_some_and(|(loading_key, loading_path, _)| {
-                    loading_key == &key && loading_path == &path
-                })
-        {
-            return;
         }
-
-        self.preview_generation = self.preview_generation.wrapping_add(1);
-        let generation = self.preview_generation;
-        self.preview = None;
-        self.preview_loading = Some((key.clone(), path.clone(), generation));
+        self.previews.retain(|key, _| wanted.contains(key));
+        self.preview_loading.retain(|key| wanted.contains(key));
         let max_edge = (grid_metrics(self.config.width, self.config.max_results).cell_size * 2.0)
             .round()
             .max(1.0) as u32;
-        let notify = self.preview_notify.clone();
-        std::thread::spawn(move || {
-            if let Ok(decoded) = decode_preview(&path, max_edge) {
-                notify.send(PreviewReady {
-                    key,
-                    path,
-                    generation,
-                    frames: decoded.frames,
-                    delays: decoded.delays,
-                    minimum_delay: decoded.minimum_delay,
-                });
+        let generation = self.preview_generation;
+        for (key, path) in wanted {
+            let id = (key, path);
+            if self.previews.contains_key(&id) || !self.preview_loading.insert(id.clone()) {
+                continue;
             }
-        });
+            let (key, path) = id;
+            let notify = self.preview_notify.clone();
+            std::thread::spawn(move || {
+                if let Ok(decoded) = decode_preview(&path, max_edge) {
+                    notify.send(PreviewReady {
+                        key,
+                        path,
+                        generation,
+                        frames: decoded.frames,
+                        delays: decoded.delays,
+                        minimum_delay: decoded.minimum_delay,
+                    });
+                }
+            });
+        }
     }
 
     fn animating(&self) -> bool {
@@ -1474,22 +1460,18 @@ impl Flint {
         cell_size: f32,
     ) -> Element<'a, Message> {
         let selected = i == self.selected;
-        let preview = if selected {
-            self.preview
-                .as_ref()
-                .filter(|preview| {
-                    matches!(&row.target, Target::Provider { key, .. } if key == &preview.key)
-                        && row.preview.as_ref() == Some(&preview.path)
-                })
+        let preview = match (&row.target, &row.preview) {
+            (Target::Provider { key, .. }, Some(path)) => self
+                .previews
+                .get(&(key.clone(), path.clone()))
                 .and_then(|preview| {
                     let frame = frame_at_elapsed(
                         self.now.saturating_duration_since(preview.started_at),
                         &preview.delays,
                     );
                     preview.frames.get(frame).cloned()
-                })
-        } else {
-            None
+                }),
+            _ => None,
         };
         let icon: Element<'_, Message> = if let Some(handle) = preview {
             image(handle)
@@ -1530,7 +1512,7 @@ impl Flint {
                     background: Some(Background::Color(p.panel)),
                     border: border::rounded(8)
                         .color(if selected { p.accent } else { p.border })
-                        .width(if selected { 2.0 } else { 1.0 }),
+                        .width(if selected { 3.0 } else { 1.0 }),
                     ..Default::default()
                 }),
         )
@@ -1696,6 +1678,7 @@ where
 {
     let mut frames = Vec::new();
     let mut delays = Vec::new();
+    let mut bytes = 0;
     for frame in decoder.into_frames().take(MAX_PREVIEW_FRAMES) {
         let frame = frame?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
@@ -1707,6 +1690,10 @@ where
             delay
         };
         let buffer = ::image::imageops::thumbnail(frame.buffer(), max_edge.max(1), max_edge.max(1));
+        bytes += buffer.as_raw().len();
+        if bytes > MAX_PREVIEW_BYTES && !frames.is_empty() {
+            break;
+        }
         frames.push(image::Handle::from_rgba(
             buffer.width(),
             buffer.height(),
