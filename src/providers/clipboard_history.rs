@@ -342,6 +342,23 @@ impl ClipboardHistory {
         if cfg.enabled && !self.watcher_started {
             self.start_watcher();
         }
+        let evicted = {
+            let mut guard = self.store.lock().expect("clipboard store lock poisoned");
+            if guard.entries.len() > cfg.max_entries {
+                Some(guard.evict(cfg.max_entries))
+            } else {
+                None
+            }
+        };
+        if let Some(evicted_files) = evicted {
+            let store = Arc::clone(&self.store);
+            std::thread::spawn(move || {
+                let guard = store.lock().expect("clipboard store lock poisoned");
+                if guard.save() {
+                    guard.remove_files(&evicted_files);
+                }
+            });
+        }
     }
 }
 
@@ -1282,6 +1299,31 @@ mod tests {
         assert_eq!(main_search[0].title, "Clipboard history");
         assert_eq!(main_search[0].kind, "Command");
         assert_eq!(main_search[0].action, "Open");
+
+        // Lowering max_entries prunes existing entries immediately and persists off-thread.
+        let mut smaller_config = Config::default();
+        smaller_config.clipboard.max_entries = 1;
+        let smaller_cx = Context {
+            config: &smaller_config,
+            compositor: None,
+        };
+        let pruned = provider.list("", &smaller_cx);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].title, "Image 2 × 1");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Store::load(Some(dir.clone())).entries.len() != 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Store::load(Some(dir.clone())).entries.len(), 1);
+
+        // Disabling hides the mode and search row.
+        smaller_config.clipboard.enabled = false;
+        let disabled_cx = Context {
+            config: &smaller_config,
+            compositor: None,
+        };
+        assert!(provider.search("clip", &disabled_cx).is_empty());
+        assert!(provider.mode().is_none());
 
         fs::remove_dir_all(dir).unwrap();
     }
