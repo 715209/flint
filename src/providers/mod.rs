@@ -11,6 +11,7 @@ use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::screenshot::Kind;
 
+pub(crate) mod calc;
 pub(crate) mod dmenu;
 pub(crate) mod screenshot;
 
@@ -124,7 +125,11 @@ pub trait Provider: Send {
 /// Every provider, in registration order. New providers add one line here.
 pub fn all(notify: Notify, dmenu: dmenu::Dmenu) -> Vec<Box<dyn Provider>> {
     let _ = &notify;
-    vec![Box::new(screenshot::Screenshots), Box::new(dmenu)]
+    vec![
+        Box::new(calc::Calculator::new()),
+        Box::new(screenshot::Screenshots),
+        Box::new(dmenu),
+    ]
 }
 
 pub fn rank_mode(
