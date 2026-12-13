@@ -1,5 +1,5 @@
 name = "translate"
 title = "Translate"
-exec = ["python3", "main.py"]
+exec = ["flint-ext-translate"]
 search = true
 mode = true

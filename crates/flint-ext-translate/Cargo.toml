@@ -1,0 +1,9 @@
+[package]
+name = "flint-ext-translate"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+flint-extension = { path = "../flint-extension" }
+serde_json.workspace = true
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
