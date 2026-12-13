@@ -162,8 +162,8 @@ Only `key` and `title` are required.
 - `confirm`: the first Enter only asks for a second one.
 
 Grid modes use square, cropped cells; the selected item's title shows in its tile. The
-launcher decodes selected GIF/WebP previews off the UI thread; other items continue to show
-their `icon` thumbnails.
+launcher decodes the GIF/WebP previews of the cells in view off the UI thread and plays them
+all; a cell shows its `icon` thumbnail until its preview is ready.
 
 ## Rust helper
 
