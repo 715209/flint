@@ -1,5 +1,5 @@
 name = "media"
 title = "Media"
-exec = ["python3", "main.py"]
+exec = ["flint-ext-media"]
 search = true
 mode = true

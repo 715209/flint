@@ -86,7 +86,7 @@ Python helper.
 
 ### Media
 
-Media uses `playerctl` from your PATH to control Spotify and other MPRIS players.
+Media controls Spotify and other MPRIS players directly over the D-Bus session bus.
 Search for actions such as `pause spotify` or `skip`, or run `flint show media` to see
 the current track, control playback and shuffle, or switch players. Media has no
 extension-specific settings.
