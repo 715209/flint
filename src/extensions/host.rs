@@ -208,6 +208,9 @@ pub struct Done {
     /// The text for the `"query"` effect.
     #[serde(default)]
     pub query: Option<String>,
+    /// The application whose window the `"focus"` effect brings forward.
+    #[serde(default)]
+    pub app: Option<String>,
 }
 
 #[derive(Deserialize)]

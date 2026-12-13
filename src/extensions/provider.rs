@@ -28,6 +28,8 @@ pub struct ExtensionProvider {
     host: Option<Host>,
     icons: IconCache,
     armed: Option<(String, Instant)>,
+    /// The application to focus once the running activation has returned.
+    focus: Option<String>,
     last_query: Option<String>,
     last_sent: Option<(String, bool, u64)>,
     text_actions: Vec<Action>,
@@ -82,6 +84,7 @@ impl ExtensionProvider {
             host,
             icons,
             armed: None,
+            focus: None,
             last_query: None,
             last_sent: None,
             asked: None,
@@ -340,7 +343,11 @@ impl ExtensionProvider {
         }
     }
 
-    fn map_effect(&self, done: Done) -> Effect {
+    fn map_effect(&mut self, done: Done) -> Effect {
+        if done.effect.as_deref() == Some("focus") {
+            self.focus = done.app;
+            return Effect::Hide;
+        }
         match (done.effect.as_deref(), done.query) {
             (Some("stay"), _) => Effect::Stay,
             (Some("enter"), _) => Effect::Enter(self.manifest.name),
@@ -348,6 +355,48 @@ impl ExtensionProvider {
             _ => Effect::Hide,
         }
     }
+}
+
+impl ExtensionProvider {
+    fn activate_row(&mut self, key: &str, action: &str) -> Effect {
+        if key == MODE_KEY {
+            self.armed = None;
+            return Effect::Enter(self.manifest.name);
+        }
+        if let Some(index) = Self::command_index(key) {
+            let Some(command) = self.manifest.commands.get(index).cloned() else {
+                self.armed = None;
+                return Effect::Hide;
+            };
+            return self.activate_command(index, &command);
+        }
+        self.activate_item(key, action)
+    }
+}
+
+/// The window of the application an extension named: the one whose app id is that name,
+/// or else contains it or is contained in it (`firefox` for `org.mozilla.firefox`).
+fn app_window(windows: &[crate::compositor::WindowInfo], app: &str) -> Option<u64> {
+    let app = app.to_lowercase();
+    if app.is_empty() {
+        return None;
+    }
+    let ids = || {
+        windows
+            .iter()
+            .map(|window| (window.id, window.app_id.to_lowercase()))
+    };
+    ids()
+        .find(|(_, id)| *id == app)
+        .or_else(|| {
+            ids().find(|(_, id)| {
+                !id.is_empty()
+                    && (id.rsplit('.').next() == Some(app.as_str())
+                        || id.contains(&app)
+                        || app.contains(id.as_str()))
+            })
+        })
+        .map(|(id, _)| id)
 }
 
 impl Provider for ExtensionProvider {
@@ -422,19 +471,19 @@ impl Provider for ExtensionProvider {
             .collect()
     }
 
-    fn activate(&mut self, key: &str, action: &str, _cx: &Context<'_>) -> Effect {
-        if key == MODE_KEY {
-            self.armed = None;
-            return Effect::Enter(self.manifest.name);
+    fn activate(&mut self, key: &str, action: &str, cx: &Context<'_>) -> Effect {
+        let effect = self.activate_row(key, action);
+        if let (Some(app), Some(compositor)) = (self.focus.take(), cx.compositor) {
+            match app_window(&compositor.windows(), &app) {
+                Some(id) => {
+                    if let Err(e) = compositor.focus(id) {
+                        eprintln!("flint: failed to focus window {id}: {e}");
+                    }
+                }
+                None => eprintln!("flint: no window of {app} to focus"),
+            }
         }
-        if let Some(index) = Self::command_index(key) {
-            let Some(command) = self.manifest.commands.get(index).cloned() else {
-                self.armed = None;
-                return Effect::Hide;
-            };
-            return self.activate_command(index, &command);
-        }
-        self.activate_item(key, action)
+        effect
     }
 
     fn text_actions(&self) -> Vec<Action> {
@@ -610,6 +659,27 @@ mod tests {
     use crate::extensions::host::ProcessItem;
 
     static TEST_NOTIFY_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_named_application_picks_its_window() {
+        let window = |id, app_id: &str| crate::compositor::WindowInfo {
+            id,
+            title: String::new(),
+            app_id: app_id.into(),
+            workspace: String::new(),
+            is_focused: false,
+        };
+        let windows = [
+            window(1, ""),
+            window(2, "com.mitchellh.ghostty"),
+            window(3, "org.mozilla.firefox"),
+            window(4, "Spotify"),
+        ];
+        assert_eq!(app_window(&windows, "spotify"), Some(4));
+        assert_eq!(app_window(&windows, "firefox"), Some(3));
+        assert_eq!(app_window(&windows, "vlc"), None);
+        assert_eq!(app_window(&windows, ""), None);
+    }
 
     fn test_manifest(commands: Vec<Command>) -> Manifest {
         Manifest {

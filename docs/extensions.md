@@ -132,7 +132,8 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
 - `results` answers `query` with the same `id`. Answers to older ids are dropped.
 - `done` answers `activate` and `text_action`. `effect` is `"hide"` (close the launcher, the
   default), `"stay"` (keep it open and query again), `"enter"` (enter this extension's
-  mode), or `"query"` (keep it open and replace what is typed with `query`).
+  mode), `"query"` (keep it open and replace what is typed with `query`), or `"focus"`
+  (close it and focus a window of the application named in `app`, such as `spotify`).
   Answer immediately and do slow work afterwards (then send `changed`): flint waits at most
   150 ms for `done` before closing the launcher anyway.
 - `targets` answers `text_targets` with the same `id`.

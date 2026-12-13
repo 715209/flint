@@ -172,6 +172,9 @@ pub enum Effect {
     Enter,
     /// Replaces what is typed in the launcher and keeps it open.
     Query(String),
+    /// Closes the launcher and focuses a window of the application with this name (its
+    /// app id, or part of it).
+    Focus(String),
 }
 
 #[derive(Clone)]
@@ -458,6 +461,7 @@ fn done(effect: Effect) -> Value {
         Effect::Stay => json!({"type": "done", "effect": "stay"}),
         Effect::Enter => json!({"type": "done", "effect": "enter"}),
         Effect::Query(query) => json!({"type": "done", "effect": "query", "query": query}),
+        Effect::Focus(app) => json!({"type": "done", "effect": "focus", "app": app}),
     }
 }
 
