@@ -191,29 +191,66 @@ fn cancelled(stop: &AtomicBool) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
-/// Downloads until the window ends, the body does, or the measurement is cancelled.
-/// Returns bytes moved and how long it took.
-fn download_transfer(stop: &AtomicBool) -> Result<(u64, Duration), String> {
+/// Downloads on a few connections at once until the window ends or the measurement is
+/// cancelled: one response is too short to measure a fast link, so each connection asks
+/// for the next as soon as the previous body ends.
+fn download_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
+    const CONNECTIONS: usize = 4;
     let start = Instant::now();
-    let mut response = TRANSFERS
-        .get(format!("{ENDPOINT}/__down?bytes={DOWNLOAD_BYTES}"))
-        .call()
-        .map_err(|error| error.to_string())?;
-    let mut moved = 0u64;
-    let mut reader = response.body_mut().as_reader();
-    let mut buffer = [0u8; 65536];
-    loop {
-        if cancelled(stop) || start.elapsed() >= DOWNLOAD_WINDOW {
-            break;
-        }
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => moved += n as u64,
-            Err(error) if moved == 0 => return Err(error.to_string()),
-            Err(_) => break,
-        }
+    let moved = Arc::new(AtomicU64::new(0));
+    let first_error = Arc::new(Mutex::new(None::<String>));
+    let mut joins = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let moved = moved.clone();
+        let first_error = first_error.clone();
+        let stop = stop.clone();
+        joins.push(thread::spawn(move || {
+            let mut buffer = [0u8; 65536];
+            'requests: loop {
+                if cancelled(&stop) || start.elapsed() >= DOWNLOAD_WINDOW {
+                    break;
+                }
+                let mut response = match TRANSFERS
+                    .get(format!("{ENDPOINT}/__down?bytes={DOWNLOAD_BYTES}"))
+                    .call()
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let mut first = first_error.lock().unwrap();
+                        if first.is_none() {
+                            *first = Some(error.to_string());
+                        }
+                        break;
+                    }
+                };
+                let mut reader = response.body_mut().as_reader();
+                loop {
+                    if cancelled(&stop) || start.elapsed() >= DOWNLOAD_WINDOW {
+                        break 'requests;
+                    }
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            moved.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Err(_) => break 'requests,
+                    }
+                }
+            }
+        }));
     }
-    Ok((moved, start.elapsed()))
+    for join in joins {
+        let _ = join.join();
+    }
+    let moved = moved.load(Ordering::Relaxed);
+    if moved == 0 {
+        match first_error.lock().unwrap().take() {
+            Some(error) => Err(error),
+            None => Ok((0, start.elapsed())),
+        }
+    } else {
+        Ok((moved, start.elapsed()))
+    }
 }
 
 /// Uploads chunks on a few connections at once until the window ends or the measurement
@@ -314,7 +351,7 @@ fn measure_ping(stop: &AtomicBool) -> Result<Duration, String> {
     best.ok_or(last_error)
 }
 
-fn measure_download(stop: &AtomicBool) -> Result<f64, String> {
+fn measure_download(stop: &Arc<AtomicBool>) -> Result<f64, String> {
     download_transfer(stop).map(|(bytes, elapsed)| bytes as f64 * 8.0 / elapsed.as_secs_f64())
 }
 
@@ -332,7 +369,7 @@ impl Job {
         self,
         state: &Mutex<State>,
         ping: impl Fn(&AtomicBool) -> Result<Duration, String>,
-        download: impl Fn(&AtomicBool) -> Result<f64, String>,
+        download: impl Fn(&Arc<AtomicBool>) -> Result<f64, String>,
         upload: impl Fn(&Arc<AtomicBool>) -> Result<f64, String>,
         mut changed: impl FnMut(),
     ) {
