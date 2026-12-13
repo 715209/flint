@@ -1,5 +1,6 @@
 //! Launcher providers contribute searchable rows and optional dedicated modes.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use iced::futures::StreamExt;
@@ -10,7 +11,12 @@ use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::screenshot::Kind;
 
+pub(crate) mod calc;
+pub(crate) mod clipboard_history;
+pub(crate) mod dmenu;
 pub(crate) mod screenshot;
+
+const MAX_MODE_ROWS: usize = 50;
 
 static RECEIVER: Mutex<Option<UnboundedReceiver<()>>> = Mutex::new(None);
 
@@ -67,9 +73,9 @@ pub enum Icon {
     Symbol(svg::Handle),
 }
 
-pub struct Mode {
+pub struct Mode<'a> {
     pub name: &'static str,
-    pub label: &'static str,
+    pub label: Cow<'a, str>,
 }
 
 pub struct Context<'a> {
@@ -93,7 +99,7 @@ pub trait Provider: Send {
     }
 
     /// The mode this provider owns, if any.
-    fn mode(&self) -> Option<Mode> {
+    fn mode(&self) -> Option<Mode<'_>> {
         None
     }
 
@@ -105,14 +111,24 @@ pub trait Provider: Send {
     /// Runs a row this provider produced.
     fn activate(&mut self, key: &str, cx: &Context) -> Effect;
 
+    /// Handles Enter when there is no row to activate.
+    fn activate_empty(&mut self, _query: &str, _cx: &Context) -> Option<Effect> {
+        None
+    }
+
     /// Called when the launcher is shown, e.g. to refresh cached state in the background.
     fn shown(&mut self) {}
 }
 
 /// Every provider, in registration order. New providers add one line here.
-pub fn all(notify: Notify) -> Vec<Box<dyn Provider>> {
-    let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(screenshot::Screenshots)];
-    providers.extend(crate::extensions::load(notify.clone(), &Config::load()));
+pub fn all(notify: Notify, dmenu: dmenu::Dmenu) -> Vec<Box<dyn Provider>> {
+    let mut providers: Vec<Box<dyn Provider>> = vec![
+        Box::new(calc::Calculator::new()),
+        Box::new(screenshot::Screenshots),
+        Box::new(dmenu),
+        Box::new(clipboard_history::ClipboardHistory::new(notify.clone())),
+    ];
+    providers.extend(crate::extensions::load(notify, &Config::load()));
     providers
 }
 
@@ -125,7 +141,7 @@ pub fn rank_mode(
     provider
         .list(query, cx)
         .into_iter()
-        .take(50)
+        .take(MAX_MODE_ROWS)
         .map(|item| crate::results::Row {
             target: crate::results::Target::Provider {
                 provider: provider_index,
@@ -148,10 +164,10 @@ mod tests {
     struct Ordered;
 
     impl Provider for Ordered {
-        fn mode(&self) -> Option<Mode> {
+        fn mode(&self) -> Option<Mode<'_>> {
             Some(Mode {
                 name: "ordered",
-                label: "Ordered",
+                label: "Ordered".into(),
             })
         }
 

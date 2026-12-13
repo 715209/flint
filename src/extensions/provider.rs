@@ -298,10 +298,10 @@ impl Provider for ExtensionProvider {
         rows
     }
 
-    fn mode(&self) -> Option<Mode> {
+    fn mode(&self) -> Option<Mode<'_>> {
         self.manifest.mode.then_some(Mode {
             name: self.manifest.name,
-            label: self.manifest.title,
+            label: self.manifest.title.into(),
         })
     }
 

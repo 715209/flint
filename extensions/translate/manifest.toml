@@ -1,0 +1,5 @@
+name = "translate"
+title = "Translate"
+exec = ["flint-ext-translate"]
+search = true
+mode = true
