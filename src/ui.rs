@@ -118,6 +118,7 @@ struct Flint {
     /// Windows as of the moment the launcher was shown.
     windows: Vec<WindowInfo>,
     query: String,
+    just_emptied: bool,
     rows: Vec<Row>,
     selected: usize,
     /// Index of the first visible row.
@@ -149,6 +150,7 @@ impl Flint {
             selector: None,
             windows: Vec::new(),
             query: String::new(),
+            just_emptied: false,
             rows: Vec::new(),
             selected: 0,
             scroll: 0,
@@ -227,6 +229,7 @@ impl Flint {
                 Task::none()
             }
             Message::Query(query) => {
+                self.just_emptied = !self.query.is_empty() && query.is_empty();
                 self.query = query;
                 self.selected = 0;
                 self.scroll = 0;
@@ -235,7 +238,8 @@ impl Flint {
                 Task::none()
             }
             Message::LeaveMode => {
-                if self.mode.is_some() && self.query.is_empty() {
+                let just_emptied = std::mem::take(&mut self.just_emptied);
+                if !just_emptied && self.mode.is_some() && self.query.is_empty() {
                     self.mode = None;
                     self.query.clear();
                     self.selected = 0;
@@ -332,6 +336,7 @@ impl Flint {
             .map(|c| c.windows())
             .unwrap_or_default();
         self.query.clear();
+        self.just_emptied = false;
         self.mode = None;
         self.selected = 0;
         self.scroll = 0;
@@ -373,10 +378,12 @@ impl Flint {
             if name.is_some() {
                 self.mode = mode;
                 self.query.clear();
+                self.just_emptied = false;
                 self.selected = 0;
                 self.scroll = 0;
                 self.slide = None;
                 self.refresh();
+                return operation::focus(INPUT_ID);
             }
             return Task::none();
         }
@@ -516,10 +523,12 @@ impl Flint {
                 {
                     self.mode = Some(index);
                     self.query.clear();
+                    self.just_emptied = false;
                     self.selected = 0;
                     self.scroll = 0;
                     self.slide = None;
                     self.refresh();
+                    return operation::focus(INPUT_ID);
                 }
                 Task::none()
             }
@@ -918,8 +927,8 @@ fn deliver(shot: Arc<Shot>, copy: bool, save: bool, config: Config) {
                 Err(e) => eprintln!("flint: cannot save screenshot: {e}"),
             }
         }
-        if copy && let Err(e) = screenshot::copy(png) {
-            eprintln!("flint: cannot copy screenshot: {e}");
+        if copy {
+            screenshot::copy(png);
         }
     });
 }

@@ -68,15 +68,9 @@ pub fn encode_png(shot: &Shot) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
-/// Offers the PNG on the clipboard; a background thread keeps serving it.
-pub fn copy(png: Vec<u8>) -> io::Result<()> {
-    use wl_clipboard_rs::copy::{MimeType, Options, Source};
-    Options::new()
-        .copy(
-            Source::Bytes(png.into_boxed_slice()),
-            MimeType::Specific("image/png".into()),
-        )
-        .map_err(io::Error::other)
+/// Offers the PNG on the clipboard.
+pub fn copy(png: Vec<u8>) {
+    crate::clipboard::copy(png, "image/png", false);
 }
 
 /// Writes the PNG into the screenshot folder and returns its path.

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Launcher providers contribute searchable rows and optional dedicated modes.
 
 use std::sync::{Arc, Mutex};
@@ -28,6 +26,7 @@ impl Notify {
         Self { sender }
     }
 
+    #[allow(dead_code)]
     pub fn changed(&self) {
         let _ = self.sender.unbounded_send(());
     }
@@ -57,7 +56,8 @@ pub struct Item {
     /// Footer label for Enter, e.g. "Run", "Copy result".
     pub action: &'static str,
     pub icon: Icon,
-    /// Ranking against apps/windows in the main search (nucleo scores). Ignored in a mode, where `list` order is kept.
+    /// Ranking against apps/windows in the main search (nucleo scores). Ignored
+    /// in a mode, where `list` order is kept.
     pub score: f32,
 }
 
@@ -74,13 +74,17 @@ pub struct Mode {
 }
 
 pub struct Context<'a> {
+    #[allow(dead_code)]
     pub config: &'a Config,
+    #[allow(dead_code)]
     pub compositor: Option<&'a Arc<dyn Compositor>>,
 }
 
 pub enum Effect {
     Hide,
+    #[allow(dead_code)]
     Stay,
+    #[allow(dead_code)]
     Enter(&'static str),
     Screenshot(Kind),
 }
