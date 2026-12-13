@@ -394,10 +394,10 @@ impl Provider for ClipboardHistory {
         }]
     }
 
-    fn mode(&self) -> Option<Mode> {
+    fn mode(&self) -> Option<Mode<'_>> {
         self.enabled.load(Ordering::Relaxed).then_some(Mode {
             name: "clipboard",
-            label: "Clipboard",
+            label: "Clipboard".into(),
         })
     }
 
