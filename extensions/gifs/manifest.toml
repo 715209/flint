@@ -5,3 +5,7 @@ search = true
 mode = true
 layout = "grid"
 placeholder = "Search KLIPY"
+
+[[text_action]]
+id = "search"
+label = "Search GIFs"

@@ -54,6 +54,14 @@ detail = "Restart the computer"
 run = ["systemctl", "reboot"]
 confirm = true                # Enter twice: the first press asks "Press Enter again"
 icon = "system-reboot"
+
+# Things the program can do with whatever the user typed. Each is offered as an action of
+# the Text row in the main search. `target` names what has to be picked first (shown in
+# the empty target tile); leave it out for an action that needs nothing more.
+[[text_action]]
+id = "translate"
+label = "Translate to…"
+target = "Language"
 ```
 
 ## Settings
@@ -86,6 +94,8 @@ Extensions must exit when stdin closes.
 {"type":"activate","key":"dev_08_FF_44_51_9A_65","alt":true}
 {"type":"activate","key":"dev_08_FF_44_51_9A_65","action":"forget"}
 {"type":"shown"}
+{"type":"text_targets","id":3,"action":"translate","text":"good morning"}
+{"type":"text_action","action":"translate","text":"good morning","target":"de"}
 ```
 
 - `init` is sent once, first.
@@ -97,6 +107,8 @@ Extensions must exit when stdin closes.
   selected item has `alt_action`, Shift+Enter sends `"alt": true`; otherwise Shift+Enter
   does nothing. When the item lists `actions`, `"action"` carries the id of the one to run.
 - `shown` is sent each time the launcher opens. Use it to refresh cached state.
+- `text_targets` and `text_action` are only sent to extensions whose manifest lists a
+  `[[text_action]]`; see [Text actions](#text-actions).
 
 flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends the bundled
 `lib` directory (next to the bundled extensions) to `PYTHONPATH`, so Python extensions can
@@ -107,16 +119,20 @@ flint sets `FLINT_EXTENSION=<name>` in the program's environment and prepends th
 ```json
 {"type":"results","id":7,"items":[ ... ]}
 {"type":"done","effect":"hide"}
+{"type":"done","effect":"query","query":"tr:de good morning"}
+{"type":"targets","id":3,"items":[{"key":"de","title":"German","detail":"de"}]}
 {"type":"changed"}
 {"type":"copy","text":"hunter2","sensitive":true}
 {"type":"copy","path":"/home/user/.cache/flint/gifs/hello-md.gif","mime":"image/gif"}
 ```
 
 - `results` answers `query` with the same `id`. Answers to older ids are dropped.
-- `done` answers `activate`. `effect` is `"hide"` (close the launcher, the default),
-  `"stay"` (keep it open and query again), or `"enter"` (enter this extension's mode).
+- `done` answers `activate` and `text_action`. `effect` is `"hide"` (close the launcher, the
+  default), `"stay"` (keep it open and query again), `"enter"` (enter this extension's
+  mode), or `"query"` (keep it open and replace what is typed with `query`).
   Answer immediately and do slow work afterwards (then send `changed`): flint waits at most
   150 ms for `done` before closing the launcher anyway.
+- `targets` answers `text_targets` with the same `id`.
 - `changed`: state changed on its own (a device connected, a song changed); flint
   re-sends the current query if the launcher is open.
 - `copy` puts `text` on the clipboard. With `sensitive: true` it is marked as a password
@@ -164,6 +180,36 @@ Only `key` and `title` are required.
 Grid modes use square, cropped cells; the selected item's title shows in its tile. The
 launcher decodes the GIF/WebP previews of the cells in view off the UI thread and plays them
 all; a cell shows its `icon` thumbnail until its preview is ready.
+
+### Text actions
+
+What the user types in the main search is also offered as a Text row. An extension adds
+actions to that row by listing them in its manifest:
+
+```toml
+[[text_action]]
+id = "search"
+label = "Search the web"
+
+[[text_action]]
+id = "translate"
+label = "Translate to…"
+target = "Language"
+```
+
+The list is read from the manifest, so the row is built without asking the program anything.
+`id` must be unique within the extension. The program is only involved once the user picks
+one of its actions:
+
+- For an action with a `target`, flint sends `text_targets` when the user moves to the
+  target tile. Answer with `targets` and the same `id`; each item has a `key`, a `title` and
+  an optional `detail`. flint filters the list as the user types. Answer from cached state:
+  flint waits at most 150 ms and otherwise shows the list it got last time.
+- `text_action` runs the action. `text` is what was typed, `target` the `key` of the picked
+  target (absent for an action without one). Answer with `done`, as for `activate`.
+
+An extension without `[[text_action]]` entries never receives either message, and a program
+that ignores them, as unknown message types must be, only makes its actions do nothing.
 
 ## Rust helper
 
@@ -215,6 +261,9 @@ fn main() {
 }
 ```
 
+For text actions, override `text_targets(action, text) -> Vec<Target>` and
+`run_on_text(action, text, target) -> Effect`; `Effect::Query(text)` replaces what is typed.
+
 `query` should return quickly from cached state. Run slow work on the extension's own threads,
 then call `Handle::changed()` after updating that state.
 
@@ -238,6 +287,15 @@ The bundled Rust extensions expose these actions, the first being the Enter acti
 | media | Switch to player | Switch, Play/Pause, Next, Previous, Stop |
 | translate | Translation | Copy, Open in Google Translate |
 | websearch | Search or URL | Search / Open, Copy link |
+
+And these text actions:
+
+| Extension | Action | Target |
+| --- | --- | --- |
+| gifs | Search GIFs (enters the mode with the text) | |
+| translate | Translate to… (shows the translation as a row) | Language |
+| websearch | Search the web | |
+| websearch | Search with… | Engine |
 
 ## Python helper
 
@@ -267,5 +325,7 @@ MyExtension().run()
 ```
 
 Use `self.changed()` to announce background state changes and `self.copy(text,
-sensitive=False)` to copy text. The helper runs query handlers separately from its input
+sensitive=False)` to copy text. For text actions, override `on_text_targets(action, text)`
+(a list of `{"key", "title", "detail"}` dicts) and `on_text_action(action, text, target)`,
+which returns an effect or `("query", text)`. The helper runs query handlers separately from its input
 reader, keeps only the newest pending query, and echoes each query's `id` in its results.

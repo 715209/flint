@@ -3,3 +3,8 @@ title = "Translate"
 exec = ["flint-ext-translate"]
 search = true
 mode = true
+
+[[text_action]]
+id = "translate"
+label = "Translate to…"
+target = "Language"

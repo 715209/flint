@@ -262,7 +262,8 @@ mod tests {
             &mut providers,
             &cx,
         );
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].kind, "Text");
         assert_eq!(rows[0].title, "2");
         assert_eq!(rows[0].kind, "Calculator");
         assert!(matches!(

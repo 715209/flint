@@ -89,6 +89,16 @@ An action that ends in "…" needs one more thing, such as the workspace to move
 Enter or Tab on it opens a third tile with the choices listed below; type to filter, Enter runs
 the action, and Escape goes back to the action.
 
+### Typed text
+
+Whatever you type in the main search is also offered as a **Text** row, always the last one,
+so it never pushes a match down and is the only row when nothing matches. With the list
+open, Up from the first row reaches it. Enter copies the text. Tab shows its other actions:
+**Search the web**, **Search with…** (pick the engine), **Search GIFs**, and
+**Translate to…** (pick the language). Enter runs the action you picked last time.
+Extensions add their own actions to this row; see
+[docs/extensions.md](docs/extensions.md).
+
 ### Pick from stdin (dmenu)
 
 Replace `dmenu` or `fuzzel --dmenu` in a script with `flint dmenu [-p TEXT]`.
@@ -200,6 +210,8 @@ for one query (for example, `tr:de good morning`). Open Translate mode with
 `flint show translate` to translate without a prefix. Only those translation queries
 are sent to Google Translate. Press Enter on a translation to copy it and close flint.
 Its other action, **Open in Google Translate**, opens the same text in the browser.
+Any typed text can also be translated without the prefix: Tab on its Text row, choose
+**Translate to…** and pick the language.
 
 ```toml
 [extensions.translate]
@@ -212,7 +224,8 @@ alt_target = "nl" # Used when the detected source is already the target.
 Type `gif <query>` to search KLIPY without making a request from the main search, then
 press Enter to open the animated grid. Run `flint show gifs` to browse trending GIFs.
 Enter copies a share link; Shift+Enter copies the GIF file. A GIF's third action,
-**Open in browser**, opens the share link with `xdg-open`.
+**Open in browser**, opens the share link with `xdg-open`. **Search GIFs** on the Text
+row opens the grid for whatever you typed.
 
 Get an API key at [partner.klipy.com](https://partner.klipy.com), then configure:
 
@@ -245,12 +258,14 @@ KLIPY test keys are limited to 100 requests per hour.
 Type a prefix and some text, such as `g flint launcher` or `gh wayland`. The built-in
 prefixes are `g` (Google), `ddg` (DuckDuckGo), `gh` (GitHub), `yt` (YouTube),
 `w` (Wikipedia), `nix` (NixOS packages), `nixopt` (NixOS options), `hm` (Home Manager
-options), `crates` (crates.io), and `rs` (docs.rs). Other queries get a low-priority web
-search row, and URLs and domains such as `example.com` also get an Open row.
-Enter opens the row with `xdg-open`; **Copy link** copies its URL instead.
+options), `crates` (crates.io), and `rs` (docs.rs). URLs and domains such as `example.com`
+get an Open row. Enter opens the row with `xdg-open`; **Copy link** copies its URL instead.
+
+Anything else is searched from its Text row: **Search the web** uses the default engine and
+**Search with…** lets you pick one.
 
 Add or override prefixes with HTTP(S) URL templates containing `{query}`, and set
-the default prefix for the fallback search (defaults to `g`):
+the default prefix used by **Search the web** (defaults to `g`):
 
 ```toml
 [extensions.websearch]

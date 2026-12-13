@@ -57,6 +57,15 @@ pub struct ProcessItem {
     pub confirm: bool,
 }
 
+/// Something a text action can be aimed at.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProcessTarget {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub id: u64,
@@ -72,7 +81,9 @@ struct State {
     changed_generation: u64,
     snapshot: Option<Snapshot>,
     done_count: u64,
-    done_effect: String,
+    done: Done,
+    /// The answer to the `text_targets` request with this id.
+    targets: Option<(u64, Vec<ProcessTarget>)>,
 }
 
 type SharedState = Arc<(Mutex<State>, Condvar)>;
@@ -180,9 +191,20 @@ struct Results {
 }
 
 #[derive(Deserialize)]
-struct Done {
+struct Targets {
+    id: u64,
+    items: Vec<ProcessTarget>,
+}
+
+/// How an extension answered an activation.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Done {
+    /// `"hide"` when missing.
     #[serde(default)]
-    effect: Option<String>,
+    pub effect: Option<String>,
+    /// The text for the `"query"` effect.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -278,15 +300,52 @@ impl Host {
             .changed_generation
     }
 
-    pub fn activate(&mut self, key: &str, activation: Activation<'_>) -> Option<String> {
-        let sender = self.running.as_ref()?.sender.clone();
-        let state = self.state.0.lock().expect("extension state lock poisoned");
-        let done_count = state.done_count;
-        let message = match activation {
+    pub fn activate(&mut self, key: &str, activation: Activation<'_>) -> Option<Done> {
+        self.request_done(match activation {
             Activation::Action => json!({"type": "activate", "key": key}),
             Activation::AltAction => json!({"type": "activate", "key": key, "alt": true}),
             Activation::Listed(id) => json!({"type": "activate", "key": key, "action": id}),
-        };
+        })
+    }
+
+    /// Runs one of the manifest's text actions on `text`.
+    pub fn text_action(&mut self, action: &str, text: &str, target: Option<&str>) -> Option<Done> {
+        self.ensure_running();
+        let mut message = json!({"type": "text_action", "action": action, "text": text});
+        if let Some(target) = target {
+            message["target"] = target.into();
+        }
+        self.request_done(message)
+    }
+
+    /// What a text action can be aimed at, or `None` when the extension did not answer
+    /// in time.
+    pub fn text_targets(&mut self, action: &str, text: &str) -> Option<Vec<ProcessTarget>> {
+        self.ensure_running();
+        let sender = self.running.as_ref()?.sender.clone();
+        self.next_id += 1;
+        let id = self.next_id;
+        let state = self.state.0.lock().expect("extension state lock poisoned");
+        let message = json!({"type": "text_targets", "id": id, "action": action, "text": text});
+        if sender.send(message).is_err() {
+            return None;
+        }
+        let answered = |state: &State| state.targets.as_ref().is_some_and(|(at, _)| *at == id);
+        let (mut state, _) = self
+            .state
+            .1
+            .wait_timeout_while(state, ACTIVATE_TIMEOUT, |state| !answered(state))
+            .expect("extension state lock poisoned while waiting for targets");
+        answered(&state)
+            .then(|| state.targets.take())
+            .flatten()
+            .map(|(_, items)| items)
+    }
+
+    fn request_done(&mut self, message: Value) -> Option<Done> {
+        let sender = self.running.as_ref()?.sender.clone();
+        let state = self.state.0.lock().expect("extension state lock poisoned");
+        let done_count = state.done_count;
         if sender.send(message).is_err() {
             return None;
         }
@@ -297,7 +356,7 @@ impl Host {
                 state.done_count == done_count
             })
             .expect("extension state lock poisoned while waiting for activation");
-        (state.done_count != done_count).then(|| state.done_effect.clone())
+        (state.done_count != done_count).then(|| state.done.clone())
     }
 
     fn send(&self, message: Value) {
@@ -565,8 +624,23 @@ fn handle_line(
             if current.generation != generation {
                 return;
             }
-            current.done_effect = done.effect.unwrap_or_else(|| "hide".into());
+            current.done = done;
             current.done_count += 1;
+            state.1.notify_all();
+        }
+        "targets" => {
+            let targets: Targets = match serde_json::from_value(message) {
+                Ok(targets) => targets,
+                Err(error) => {
+                    eprintln!("flint: malformed targets from extension {name}: {error}");
+                    return;
+                }
+            };
+            let mut current = state.0.lock().expect("extension state lock poisoned");
+            if current.generation != generation {
+                return;
+            }
+            current.targets = Some((targets.id, targets.items));
             state.1.notify_all();
         }
         "changed" => {
@@ -766,6 +840,46 @@ mod tests {
     }
 
     #[test]
+    fn asks_the_process_for_text_targets_and_runs_a_text_action() {
+        let config = crate::config::Config::default();
+        let notify = Notify::new();
+        let icons = IconCache::new(config.clone(), notify.clone());
+        let script = r#"while read -r line; do case "$line" in
+            *text_targets*) echo '{"type":"targets","id":1,"items":[{"key":"nl","title":"Dutch"}]}';;
+            *'"target":"nl"'*) echo '{"type":"done","effect":"query","query":"tr:nl hi"}';;
+            *text_action*) echo '{"type":"done"}';;
+        esac; done"#;
+        let manifest = Manifest {
+            name: "text-actions",
+            title: "Text actions",
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            exec: Some(vec!["sh".into(), "-c".into(), script.into()]),
+            search: false,
+            mode: false,
+            layout: crate::providers::Layout::List,
+            placeholder: None,
+            commands: Vec::new(),
+            text_actions: Vec::new(),
+            settings: serde_json::json!({}),
+        };
+        let mut host = Host::new(&manifest, notify, icons, None).unwrap();
+
+        let targets = host.text_targets("to", "hi").unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            (targets[0].key.as_str(), targets[0].title.as_str()),
+            ("nl", "Dutch")
+        );
+        assert_eq!(targets[0].detail, "");
+
+        let done = host.text_action("to", "hi", Some("nl")).unwrap();
+        assert_eq!(done.effect.as_deref(), Some("query"));
+        assert_eq!(done.query.as_deref(), Some("tr:nl hi"));
+        let done = host.text_action("to", "hi", None).unwrap();
+        assert_eq!(done.effect, None);
+    }
+
+    #[test]
     fn respawns_after_child_exit_while_grandchild_holds_stdout() {
         let config = crate::config::Config::default();
         let notify = Notify::new();
@@ -780,6 +894,7 @@ mod tests {
             layout: crate::providers::Layout::List,
             placeholder: None,
             commands: Vec::new(),
+            text_actions: Vec::new(),
             settings: serde_json::json!({}),
         };
         let mut host = Host::new(&manifest, notify, icons, None).unwrap();

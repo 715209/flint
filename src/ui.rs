@@ -949,6 +949,17 @@ impl Flint {
                 }
                 return self.apply_effect(effect);
             }
+            Target::Text(text) => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let effect = crate::text::run(&mut self.providers, &text, action, None, &cx);
+                if picked && matches!(effect, Effect::Hide) {
+                    self.usage.choose(&row_id, action);
+                }
+                return self.apply_effect(effect);
+            }
         }
         self.hide()
     }
@@ -998,6 +1009,19 @@ impl Flint {
                     if matches!(effect, Effect::Hide) {
                         self.usage.choose(&row_id, action);
                     }
+                }
+                self.apply_effect(effect)
+            }
+            Target::Text(text) => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                let row_id = row.id.clone();
+                let effect =
+                    crate::text::run(&mut self.providers, &text, action, Some(&target), &cx);
+                if matches!(effect, Effect::Hide) {
+                    self.usage.choose(&row_id, action);
                 }
                 self.apply_effect(effect)
             }
@@ -1055,6 +1079,13 @@ impl Flint {
                 self.providers
                     .get_mut(provider)
                     .map_or_else(Vec::new, |provider| provider.targets(&key, action, &cx))
+            }
+            Target::Text(text) => {
+                let cx = Context {
+                    config: &self.config,
+                    compositor: self.compositor.as_ref(),
+                };
+                crate::text::targets(&mut self.providers, &text, action, &cx)
             }
         };
         self.aim = Some(Aim {

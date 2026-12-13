@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use flint_extension::{Action, Effect, Extension, Handle, Item, Value, open_url, run};
+use flint_extension::{Action, Effect, Extension, Handle, Item, Target, Value, open_url, run};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 const ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
@@ -92,6 +92,38 @@ fn fetch_translation(text: &str, target: &str) -> Result<(String, String), Strin
     parse_response(&payload)
 }
 
+/// The languages offered as targets; any other code still works when typed as `tr:<code>`.
+const LANGUAGES: &[(&str, &str)] = &[
+    ("ar", "Arabic"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("nl", "Dutch"),
+    ("no", "Norwegian"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sv", "Swedish"),
+    ("th", "Thai"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("vi", "Vietnamese"),
+    ("zh", "Chinese"),
+];
+
 fn language_name(code: &str) -> &str {
     let normalized = code.to_ascii_lowercase();
     match normalized.as_str() {
@@ -99,37 +131,11 @@ fn language_name(code: &str) -> &str {
         "zh-tw" => return "Chinese (Traditional)",
         _ => {}
     }
-    match normalized.split('-').next().unwrap_or_default() {
-        "ar" => "Arabic",
-        "cs" => "Czech",
-        "da" => "Danish",
-        "de" => "German",
-        "el" => "Greek",
-        "en" => "English",
-        "es" => "Spanish",
-        "fi" => "Finnish",
-        "fr" => "French",
-        "he" => "Hebrew",
-        "hi" => "Hindi",
-        "hu" => "Hungarian",
-        "id" => "Indonesian",
-        "it" => "Italian",
-        "ja" => "Japanese",
-        "ko" => "Korean",
-        "nl" => "Dutch",
-        "no" => "Norwegian",
-        "pl" => "Polish",
-        "pt" => "Portuguese",
-        "ro" => "Romanian",
-        "ru" => "Russian",
-        "sv" => "Swedish",
-        "th" => "Thai",
-        "tr" => "Turkish",
-        "uk" => "Ukrainian",
-        "vi" => "Vietnamese",
-        "zh" => "Chinese",
-        _ => code,
-    }
+    let primary = normalized.split('-').next().unwrap_or_default();
+    LANGUAGES
+        .iter()
+        .find(|(listed, _)| *listed == primary)
+        .map_or(code, |(_, name)| name)
 }
 
 fn row(key: impl Into<String>, title: impl Into<String>) -> Item {
@@ -337,6 +343,31 @@ impl Extension for Translate {
         items
     }
 
+    fn text_targets(&mut self, _action: &str, _text: &str) -> Vec<Target> {
+        // The configured languages first, then the rest by name.
+        let mut codes = vec![self.target.as_str(), self.alt_target.as_str()];
+        let mut rest: Vec<_> = LANGUAGES.iter().collect();
+        rest.sort_by_key(|(_, name)| *name);
+        codes.extend(rest.into_iter().map(|(code, _)| *code));
+        let mut targets: Vec<Target> = Vec::new();
+        for code in codes {
+            if !targets.iter().any(|target| target.key == code) {
+                targets.push(Target::new(code, language_name(code)).detail(code));
+            }
+        }
+        targets
+    }
+
+    fn run_on_text(&mut self, _action: &str, text: &str, target: Option<&str>) -> Effect {
+        let target = target.unwrap_or(&self.target);
+        let text = text.trim();
+        if text.is_empty() || !valid_language(target) {
+            return Effect::Stay;
+        }
+        // The translation arrives as a row of the main search.
+        Effect::Query(format!("tr:{target} {text}"))
+    }
+
     fn run_action(&mut self, key: &str, action: &str) -> Effect {
         let Some(text) = key.strip_prefix(RESULT_KEY) else {
             return Effect::Stay;
@@ -415,6 +446,30 @@ mod tests {
         assert!(parse_query("good morning", true, "nl") == query("good morning", "nl"));
         assert!(parse_query("tr:de hallo", true, "nl") == query("tr:de hallo", "nl"));
         assert!(parse_query("  ", true, "en").is_none());
+    }
+
+    #[test]
+    fn text_action_lists_languages_and_asks_for_the_translation() {
+        let mut translate = Translate::default();
+        let targets = translate.text_targets("translate", "hallo");
+        assert_eq!(targets[0], Target::new("en", "English").detail("en"));
+        assert_eq!(targets[1], Target::new("nl", "Dutch").detail("nl"));
+        assert_eq!(targets[2].title, "Arabic");
+        assert_eq!(targets.len(), LANGUAGES.len());
+
+        assert_eq!(
+            translate.run_on_text("translate", " hallo daar ", Some("de")),
+            Effect::Query("tr:de hallo daar".into())
+        );
+        assert!(parse_query("tr:de hallo daar", false, "en") == query("hallo daar", "de"));
+        assert_eq!(
+            translate.run_on_text("translate", "hallo", None),
+            Effect::Query("tr:en hallo".into())
+        );
+        assert_eq!(
+            translate.run_on_text("translate", "hallo", Some("not a language")),
+            Effect::Stay
+        );
     }
 
     #[test]
