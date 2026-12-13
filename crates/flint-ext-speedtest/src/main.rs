@@ -14,7 +14,10 @@ const PING_TRIES: usize = 3;
 // Measure over a time window so slow links get a speed instead of a timeout.
 const DOWNLOAD_WINDOW: Duration = Duration::from_secs(10);
 const UPLOAD_WINDOW: Duration = Duration::from_secs(10);
-const UPLOAD_CHUNK: u64 = 1_000_000;
+// Start small so slow uplinks finish a chunk inside the window, then double up to a cap
+// so fast links are not all round trips.
+const UPLOAD_CHUNK_MIN: usize = 64_000;
+const UPLOAD_CHUNK_MAX: usize = 8_000_000;
 // Asked for up front; reading stops at the window, so fast links never receive it all.
 // (Cloudflare rejects larger requests with 403.)
 const DOWNLOAD_BYTES: u64 = 25_000_000;
@@ -228,21 +231,23 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
     let first_error = Arc::new(Mutex::new(None::<String>));
     let mut joins = Vec::new();
     for _ in 0..CONNECTIONS {
-        let payload = vec![0u8; UPLOAD_CHUNK as usize];
         let moved = moved.clone();
         let first_error = first_error.clone();
         let stop = stop.clone();
         joins.push(thread::spawn(move || {
+            let mut chunk = UPLOAD_CHUNK_MIN;
             loop {
                 if cancelled(&stop) || start.elapsed() >= UPLOAD_WINDOW {
                     break;
                 }
+                let payload = vec![0u8; chunk];
                 match TRANSFERS
                     .post(format!("{ENDPOINT}/__up"))
                     .send(&payload[..])
                 {
                     Ok(_) => {
                         moved.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        chunk = (chunk * 2).min(UPLOAD_CHUNK_MAX);
                     }
                     Err(error) => {
                         let mut first = first_error.lock().unwrap();
