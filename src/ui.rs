@@ -183,9 +183,8 @@ impl Flint {
         if self.window.is_some() {
             // Not `keyboard::listen`: it skips events a widget captured, and the focused
             // input captures Escape.
-            let activation_enabled = self.selector.is_none();
-            subscriptions.push(iced::event::listen_with(move |event, _, _| match event {
-                iced::Event::Keyboard(event) => on_key(event, activation_enabled),
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(event) => on_key(event),
                 _ => None,
             }));
             if self.animating() {
@@ -265,7 +264,8 @@ impl Flint {
                 self.selected = i;
                 self.activate()
             }
-            Message::Activate => self.activate(),
+            Message::Activate if self.selector.is_none() => self.activate(),
+            Message::Activate => Task::none(),
             Message::Hide => self.hide(),
             Message::WindowOpened => operation::focus(INPUT_ID),
             Message::WindowClosed(id) => {
@@ -892,7 +892,7 @@ fn make_span(
     }
 }
 
-fn on_key(event: keyboard::Event, activation_enabled: bool) -> Option<Message> {
+fn on_key(event: keyboard::Event) -> Option<Message> {
     use keyboard::key::Named;
     let keyboard::Event::KeyPressed {
         key,
@@ -904,9 +904,7 @@ fn on_key(event: keyboard::Event, activation_enabled: bool) -> Option<Message> {
         return None;
     };
     match key.as_ref() {
-        keyboard::Key::Named(Named::Enter) if activation_enabled && !repeat => {
-            Some(Message::Activate)
-        }
+        keyboard::Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
         keyboard::Key::Named(Named::Escape) => Some(Message::Hide),
         keyboard::Key::Named(Named::Backspace) => Some(Message::LeaveMode),
         keyboard::Key::Named(Named::ArrowDown) => Some(Message::Move(1)),
@@ -916,35 +914,6 @@ fn on_key(event: keyboard::Event, activation_enabled: bool) -> Option<Message> {
         keyboard::Key::Character("n" | "j") if modifiers.control() => Some(Message::Move(1)),
         keyboard::Key::Character("p" | "k") if modifiers.control() => Some(Message::Move(-1)),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn enter_event(repeat: bool) -> keyboard::Event {
-        use keyboard::key::{Code, Named, Physical};
-
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(Named::Enter),
-            modified_key: keyboard::Key::Named(Named::Enter),
-            physical_key: Physical::Code(Code::Enter),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::default(),
-            text: None,
-            repeat,
-        }
-    }
-
-    #[test]
-    fn repeated_enter_does_not_activate() {
-        assert!(matches!(
-            on_key(enter_event(false), true),
-            Some(Message::Activate)
-        ));
-        assert!(on_key(enter_event(true), true).is_none());
-        assert!(on_key(enter_event(false), false).is_none());
     }
 }
 
@@ -988,4 +957,32 @@ fn ipc_commands() -> impl iced::futures::Stream<Item = ipc::Command> {
         }
     }
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enter_event(repeat: bool) -> keyboard::Event {
+        use keyboard::key::{Code, Named, Physical};
+
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Enter),
+            modified_key: keyboard::Key::Named(Named::Enter),
+            physical_key: Physical::Code(Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat,
+        }
+    }
+
+    #[test]
+    fn repeated_enter_does_not_activate() {
+        assert!(matches!(
+            on_key(enter_event(false)),
+            Some(Message::Activate)
+        ));
+        assert!(on_key(enter_event(true)).is_none());
+    }
 }
