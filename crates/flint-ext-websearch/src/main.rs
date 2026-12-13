@@ -261,9 +261,17 @@ fn default_browser_private_command() -> Option<Vec<String>> {
         .into_iter()
         .chain(dirs.split(':').map(PathBuf::from))
         .find_map(|dir| std::fs::read_to_string(dir.join("applications").join(id)).ok())?;
-    let mut command = exec_command(&entry)?;
-    command.push(flag.to_owned());
-    Some(command)
+    Some(with_flag(exec_command(&entry)?, flag))
+}
+
+/// Adds `flag` to the command, ahead of a `--` that ends its options.
+fn with_flag(mut command: Vec<String>, flag: &str) -> Vec<String> {
+    let at = command
+        .iter()
+        .position(|word| word == "--")
+        .unwrap_or(command.len());
+    command.insert(at, flag.to_owned());
+    command
 }
 
 fn open_private(command: &[String], url: &str) {
@@ -548,6 +556,11 @@ mod tests {
             ]
         );
         assert_eq!(exec_command("Name=None\n"), None);
+        let chromium = exec_command("Exec=chromium -- %U\n").unwrap();
+        assert_eq!(
+            with_flag(chromium, "--incognito"),
+            ["chromium", "--incognito", "--"]
+        );
     }
 
     #[test]
