@@ -90,14 +90,15 @@ fn evaluate(query: &str) -> Option<String> {
     if !is_plausible_math(query) {
         return None;
     }
+    let expr = query.replace('−', "-");
     let mut ctx = fend_core::Context::new();
     let timeout = Timeout::new(EVAL_TIMEOUT);
-    let result = fend_core::evaluate_with_interrupt(query, &mut ctx, &timeout).ok()?;
+    let result = fend_core::evaluate_with_interrupt(&expr, &mut ctx, &timeout).ok()?;
     if result.output_is_empty() {
         return None;
     }
     let raw = result.get_main_result().trim();
-    if raw.is_empty() || raw.contains(|c: char| c.is_control()) || raw == query {
+    if raw.is_empty() || raw.contains(|c: char| c.is_control()) || raw == query || raw == expr {
         return None;
     }
     Some(raw.to_owned())
@@ -194,6 +195,7 @@ mod tests {
     fn evaluates_supported_expressions_and_ignores_echoes() {
         assert_eq!(evaluate("1+1").as_deref(), Some("2"));
         assert_eq!(evaluate("2 − 1").as_deref(), Some("1"));
+        assert_eq!(evaluate("1e−3").as_deref(), Some("0.001"));
         assert_eq!(evaluate("1920*1.5+84").as_deref(), Some("2964"));
         assert_eq!(evaluate("2^10").as_deref(), Some("1024"));
         assert_eq!(evaluate("0xff to decimal").as_deref(), Some("255"));
@@ -204,6 +206,7 @@ mod tests {
         assert_eq!(evaluate("firefox"), None);
         assert_eq!(evaluate("42"), None);
         assert_eq!(evaluate("-42"), None);
+        assert_eq!(evaluate("−42"), None);
         assert_eq!(evaluate("100 usd to eur"), None);
     }
 
