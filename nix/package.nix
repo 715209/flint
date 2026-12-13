@@ -3,6 +3,7 @@
   rustPlatform,
   patchelf,
   pkg-config,
+  procps,
   wayland,
   libxkbcommon,
   vulkan-loader,
@@ -44,6 +45,9 @@ rustPlatform.buildRustPackage {
     wayland
     libxkbcommon
   ];
+
+  # The launch test runs `ps`, which the build sandbox does not provide.
+  nativeCheckInputs = [ procps ];
 
   postFixup = ''
     patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/flint
