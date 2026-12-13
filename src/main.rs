@@ -14,6 +14,7 @@ mod search;
 mod selector;
 mod theme;
 mod ui;
+mod usage;
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;

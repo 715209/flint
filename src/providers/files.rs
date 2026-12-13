@@ -285,6 +285,14 @@ impl Files {
 }
 
 impl Provider for Files {
+    fn name(&self) -> &str {
+        MODE
+    }
+
+    fn ranks_by_use(&self) -> bool {
+        false
+    }
+
     fn search(&mut self, query: &str, cx: &Context) -> Vec<Item> {
         self.sync_config(&cx.config.files);
         let query = query.trim();

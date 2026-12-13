@@ -381,6 +381,14 @@ impl ClipboardHistory {
 }
 
 impl Provider for ClipboardHistory {
+    fn name(&self) -> &str {
+        "clipboard"
+    }
+
+    fn learns(&self) -> bool {
+        false
+    }
+
     fn search(&mut self, query: &str, cx: &Context) -> Vec<Item> {
         self.sync_config(&cx.config.clipboard);
         if !cx.config.clipboard.enabled || query.trim().is_empty() {

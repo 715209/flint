@@ -5,10 +5,14 @@ use crate::compositor::WindowInfo;
 use crate::history::History;
 use crate::providers::{Action, Context, Icon, Item, Provider};
 use crate::search::Matcher;
+use crate::usage::Usage;
 use std::path::PathBuf;
 
 /// Upper bound on ranked results kept per query; the list scrolls within these.
 const MAX_RESULTS: usize = 50;
+
+/// A row picked often for the typed text scores up to this many times more on top.
+const MAX_PICK_BOOST: f32 = 4.0;
 
 /// Id of the window action that takes a workspace as its target.
 pub const MOVE_TO_WORKSPACE: &str = "move-to-workspace";
@@ -26,6 +30,9 @@ pub enum Target {
 
 #[derive(Clone)]
 pub struct Row {
+    /// What usage of the row is remembered under; the same across restarts where the
+    /// thing is. A window goes by its app, since window ids don't last.
+    pub id: String,
     pub target: Target,
     pub title: String,
     /// Char indices of `title` to highlight, ascending.
@@ -43,6 +50,7 @@ pub fn rank(
     index: &AppIndex,
     windows: &[WindowInfo],
     history: &History,
+    usage: &Usage,
     providers: &mut [Box<dyn Provider>],
     cx: &Context<'_>,
 ) -> Vec<Row> {
@@ -102,6 +110,7 @@ pub fn rank(
                 // Slightly below an equally matching app, so the app row stays on top.
                 score * 0.95,
                 Row {
+                    id: format!("window/{}", window.app_id),
                     target: Target::Window(window.id),
                     title: if window.title.is_empty() {
                         app_name.unwrap_or(&window.app_id).to_string()
@@ -128,8 +137,18 @@ pub fn rank(
 
     for (provider, provider_impl) in providers.iter_mut().enumerate() {
         for item in provider_impl.search(query, cx) {
-            scored.push((item.score, provider_row(provider, item)));
+            let score = item.score;
+            let row = provider_row(provider, provider_impl.name(), item, usage);
+            let boost = match provider_impl.ranks_by_use() {
+                true => 1.0 + usage.uses(&row.id).min(10.0) * 0.05,
+                false => 1.0,
+            };
+            scored.push((score * boost, row));
         }
+    }
+    // What was picked for this text before counts for more than how well it matches.
+    for (score, row) in &mut scored {
+        *score *= 1.0 + usage.picks(&row.id, query).min(MAX_PICK_BOOST);
     }
     scored.sort_by(|a, b| {
         b.0.total_cmp(&a.0).then_with(|| {
@@ -144,8 +163,18 @@ pub fn rank(
     scored.into_iter().map(|(_, row)| row).collect()
 }
 
-fn provider_row(provider: usize, item: Item) -> Row {
+pub(crate) fn provider_row(provider: usize, name: &str, item: Item, usage: &Usage) -> Row {
+    let id = format!("{name}/{}", item.key);
+    let mut actions = item.actions;
+    // The action picked last time is the one Enter runs.
+    if let Some(at) = usage
+        .chosen(&id)
+        .and_then(|chosen| actions.iter().position(|action| action.id == chosen))
+    {
+        actions[..=at].rotate_right(1);
+    }
     Row {
+        id,
         target: Target::Provider {
             provider,
             key: item.key,
@@ -154,7 +183,7 @@ fn provider_row(provider: usize, item: Item) -> Row {
         highlight: item.highlight,
         detail: item.detail,
         kind: item.kind,
-        actions: item.actions,
+        actions,
         icon: item.icon,
         preview: item.preview,
     }
@@ -179,6 +208,7 @@ pub(crate) fn words_start_with(text: &str, query: &str) -> bool {
 fn app_row(i: usize, index: &AppIndex, highlight: Vec<u32>) -> Row {
     let app = &index.apps[i];
     Row {
+        id: format!("app/{}", app.id),
         target: Target::App(i),
         title: app.name.clone(),
         highlight,
@@ -203,21 +233,84 @@ mod tests {
     #[test]
     fn screenshot_commands_appear_only_when_searched() {
         let (index, history) = (AppIndex::default(), History::default());
+        let usage = Usage::default();
         let config = Config::default();
         let cx = Context {
             config: &config,
             compositor: None,
         };
         let mut providers = vec![Box::new(Screenshots) as Box<dyn Provider>];
-        assert!(rank("", &index, &[], &history, &mut providers, &cx).is_empty());
-        let rows = rank("shot", &index, &[], &history, &mut providers, &cx);
+        assert!(rank("", &index, &[], &history, &usage, &mut providers, &cx).is_empty());
+        let rows = rank("shot", &index, &[], &history, &usage, &mut providers, &cx);
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|r| r.kind == "Command"));
-        let rows = rank("shot reg", &index, &[], &history, &mut providers, &cx);
+        let rows = rank(
+            "shot reg",
+            &index,
+            &[],
+            &history,
+            &usage,
+            &mut providers,
+            &cx,
+        );
         assert!(matches!(
             &rows[0].target,
             Target::Provider { key, .. } if key == "region"
         ));
+    }
+
+    #[test]
+    fn what_was_picked_for_the_text_before_comes_first() {
+        let (index, history) = (AppIndex::default(), History::default());
+        let config = Config::default();
+        let cx = Context {
+            config: &config,
+            compositor: None,
+        };
+        let mut providers = vec![Box::new(Screenshots) as Box<dyn Provider>];
+        let mut ids = |usage: &Usage, query: &str| -> Vec<String> {
+            rank(query, &index, &[], &history, usage, &mut providers, &cx)
+                .into_iter()
+                .map(|row| row.id)
+                .collect()
+        };
+        let mut usage = Usage::default();
+        let other = ids(&usage, "sh").remove(2);
+        usage.record(&other, "sho");
+        assert_eq!(ids(&usage, "sh")[0], other);
+    }
+
+    #[test]
+    fn the_action_picked_last_time_goes_first() {
+        let item = || Item {
+            key: "a.txt".into(),
+            title: "a.txt".into(),
+            highlight: Vec::new(),
+            detail: String::new(),
+            kind: "File",
+            actions: vec![
+                Action::new("open", "Open"),
+                Action::new("reveal", "Show in Folder"),
+                Action::new("copy", "Copy Path"),
+            ],
+            icon: Icon::None,
+            preview: None,
+            score: 0.0,
+        };
+        let ids = |usage: &Usage| -> Vec<&str> {
+            provider_row(0, "files", item(), usage)
+                .actions
+                .iter()
+                .map(|action| action.id)
+                .collect()
+        };
+        let mut usage = Usage::default();
+        assert_eq!(ids(&usage), ["open", "reveal", "copy"]);
+        usage.choose("files/a.txt", "copy");
+        assert_eq!(ids(&usage), ["copy", "open", "reveal"]);
+        // An action the row no longer offers changes nothing.
+        usage.choose("files/a.txt", "gone");
+        assert_eq!(ids(&usage), ["open", "reveal", "copy"]);
     }
 
     #[test]

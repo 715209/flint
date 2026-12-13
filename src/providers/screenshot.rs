@@ -8,6 +8,10 @@ use super::{Action, Context, Effect, Icon, Item, Provider};
 pub struct Screenshots;
 
 impl Provider for Screenshots {
+    fn name(&self) -> &str {
+        "screenshot"
+    }
+
     fn search(&mut self, query: &str, _cx: &Context) -> Vec<Item> {
         if query.trim().is_empty() {
             return Vec::new();
