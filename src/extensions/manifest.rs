@@ -63,7 +63,12 @@ pub fn bundled_dir() -> Option<PathBuf> {
     std::env::var_os("FLINT_EXTENSIONS_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+        .map(absolute_or_raw)
         .or_else(default_bundled_dir)
+}
+
+fn absolute_or_raw(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn default_bundled_dir() -> Option<PathBuf> {
@@ -231,6 +236,15 @@ mod tests {
 
     fn manifest(name: &str, title: &str) -> String {
         format!("name = {name:?}\ntitle = {title:?}\n")
+    }
+
+    #[test]
+    fn relative_bundled_directory_becomes_absolute() {
+        let current_dir = std::env::current_dir().unwrap();
+        assert_eq!(
+            absolute_or_raw(PathBuf::from("relative/extensions")),
+            current_dir.join("relative/extensions")
+        );
     }
 
     #[test]
