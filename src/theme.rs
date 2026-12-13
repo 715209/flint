@@ -19,7 +19,7 @@ pub struct Palette {
 impl Palette {
     pub fn new(config: &Config) -> Self {
         let accent = parse_hex(&config.accent).unwrap_or(Color::from_rgb8(0x7f, 0xc8, 0xff));
-        match config.theme {
+        let mut palette = match config.theme {
             ThemeMode::Dark => Self {
                 panel: Color::from_rgb8(0x1c, 0x1c, 0x1e),
                 border: Color::from_rgb8(0x3a, 0x3a, 0x3d),
@@ -40,7 +40,10 @@ impl Palette {
                 accent,
                 shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
             },
-        }
+        };
+        // Only the panels are see-through; what is drawn on them stays solid.
+        palette.panel.a = config.opacity.clamp(0.0, 1.0);
+        palette
     }
 
     /// The palette with every color's opacity multiplied by `alpha`, for fading.
@@ -81,6 +84,16 @@ fn parse_hex(s: &str) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_panel_takes_the_configured_opacity() {
+        let palette = Palette::new(&Config {
+            opacity: 0.5,
+            ..Config::default()
+        });
+        assert_eq!(palette.panel.a, 0.5);
+        assert_eq!(palette.text.a, 1.0);
+    }
 
     #[test]
     fn parses_hex_accent() {
