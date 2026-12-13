@@ -361,9 +361,12 @@ impl Provider for Files {
     }
 
     fn children(&mut self, key: &str, query: &str, _cx: &Context) -> Option<Vec<Item>> {
-        Path::new(key)
-            .is_dir()
-            .then(|| self.browse(&format!("{key}/{}", query.trim())))
+        let filter = query.trim();
+        // No name has a slash in it; as part of the path it would list another folder.
+        Path::new(key).is_dir().then(|| match filter.contains('/') {
+            true => Vec::new(),
+            false => self.browse(&format!("{key}/{filter}")),
+        })
     }
 
     fn activate(&mut self, key: &str, action: &str, _cx: &Context) -> Effect {
@@ -688,6 +691,8 @@ mod tests {
         assert!(inside[0].enter && !inside[1].enter);
         assert_eq!(titles(inside), ["deep", "a.txt"]);
         assert_eq!(titles(files.children(docs, "a", &cx).unwrap()), ["a.txt"]);
+        assert!(files.children(docs, "../", &cx).unwrap().is_empty());
+        assert!(files.children(docs, "deep/", &cx).unwrap().is_empty());
         let deep = format!("{docs}/deep");
         assert_eq!(titles(files.children(&deep, "", &cx).unwrap()), ["b.txt"]);
         assert!(files.children(&format!("{docs}/a.txt"), "", &cx).is_none());
