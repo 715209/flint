@@ -585,6 +585,7 @@ impl Gifs {
                 download_media(&url, &path)
             };
             if !saved {
+                let _ = fs::remove_file(&path);
                 eprintln!("flint-ext-gifs: cannot save {}", path.display());
             }
         });
@@ -633,7 +634,11 @@ fn configured_downloads(dirs: &str, home: &Path) -> Option<PathBuf> {
 fn free_path(folder: &Path, name: &str, extension: &str) -> PathBuf {
     let mut path = folder.join(format!("{name}.{extension}"));
     let mut number = 1;
-    while path.exists() {
+    // Creating the file claims the name, so a save still downloading keeps it.
+    while let Err(error) = fs::File::create_new(&path) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            break;
+        }
         path = folder.join(format!("{name}-{number}.{extension}"));
         number += 1;
     }
