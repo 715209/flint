@@ -100,6 +100,25 @@ impl Files {
         }
     }
 
+    /// The configured roots as absolute paths; a relative one is taken from the home folder.
+    fn roots(&self) -> Vec<String> {
+        self.config
+            .roots
+            .iter()
+            .map(|root| {
+                let root = expand(root, &self.home);
+                let root = match root.starts_with('/') {
+                    true => root,
+                    false => format!("{}/{root}", self.home),
+                };
+                match root.trim_end_matches('/') {
+                    "" => "/".to_owned(),
+                    root => root.to_owned(),
+                }
+            })
+            .collect()
+    }
+
     /// Rebuilds the index on a background thread, unless one is already at it.
     fn rescan(&self) {
         if !self.config.enabled {
@@ -112,12 +131,7 @@ impl Files {
             }
             index.scanning = true;
         }
-        let roots: Vec<PathBuf> = self
-            .config
-            .roots
-            .iter()
-            .map(|root| PathBuf::from(expand(root, &self.home)))
-            .collect();
+        let roots: Vec<PathBuf> = self.roots().into_iter().map(PathBuf::from).collect();
         let exclude = self.config.exclude.clone();
         let index = Arc::clone(&self.index);
         let notify = self.notify.clone();
@@ -229,12 +243,7 @@ impl Files {
     /// own contents.
     fn recent(&self) -> Vec<Item> {
         let index = self.index.lock().expect("file index lock poisoned");
-        let roots: Vec<String> = self
-            .config
-            .roots
-            .iter()
-            .map(|root| expand(root, &self.home).trim_end_matches('/').to_owned())
-            .collect();
+        let roots = self.roots();
         let mut rows: Vec<(f32, &Entry)> = index
             .entries
             .iter()
