@@ -429,6 +429,7 @@ impl Flint {
         let Some(id) = self.window.take() else {
             return Task::none();
         };
+        release_freed_memory();
         // Pick up newly installed apps while nobody is waiting.
         Task::batch([Task::done(Message::RemoveWindow(id)), self.reindex()])
     }
@@ -959,6 +960,17 @@ fn make_span(
     } else {
         span(s)
     }
+}
+
+fn release_freed_memory() {
+    #[cfg(target_env = "gnu")]
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // glibc keeps freed renderer memory in per-thread arenas.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    });
 }
 
 fn on_key(event: keyboard::Event) -> Option<Message> {
