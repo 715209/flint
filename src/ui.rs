@@ -1652,8 +1652,7 @@ impl Flint {
         self.rows.get(self.selected).map(|row| row.id.clone())
     }
 
-    /// Starts the list growing when it opens and the subject tile fading when the result
-    /// in it changes.
+    /// Starts the subject tile fading when the result in it changes.
     fn sync_motion(&mut self) {
         let subject = self.subject_id();
         if subject != self.subject_fade.0 {
