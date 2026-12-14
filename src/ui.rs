@@ -8,6 +8,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ::image::AnimationDecoder;
+use iced::advanced::widget::{Operation, Tree, Widget};
+use iced::advanced::{self, Renderer as _};
 use iced::futures::StreamExt;
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::widget::text::{LineHeight, Wrapping};
@@ -55,6 +57,8 @@ const HINTS_HEIGHT: f32 = 28.0;
 /// The line above the tiles that shows what is typed.
 const QUERY_HEIGHT: f32 = 36.0;
 const QUERY_GAP: f32 = 8.0;
+const QUERY_FOCUS_SHIM: f32 = 1.0;
+const QUERY_SLIDE: Duration = Duration::from_millis(120);
 const QUERY_SIZE: f32 = 22.0;
 /// Space between the tiles and the list below them.
 const LIST_GAP: f32 = 12.0;
@@ -331,6 +335,8 @@ struct Flint {
 
     now: Instant,
     shown_at: Instant,
+    query_reveal: (bool, Instant),
+    query_reveal_from: f32,
     /// Where the selection highlight slides from: its y offset and start time.
     slide: Option<(f32, Instant)>,
 }
@@ -342,6 +348,7 @@ impl Flint {
         let preview_notify = PreviewNotify::new();
         let dmenu = Dmenu::default();
         let providers = providers::all(notify.clone(), dmenu.clone());
+        let now = Instant::now();
         let state = Self {
             palette: Palette::new(&config),
             index: Arc::default(),
@@ -376,8 +383,10 @@ impl Flint {
             rows: Vec::new(),
             selected: 0,
             scroll: 0,
-            now: Instant::now(),
-            shown_at: Instant::now(),
+            now,
+            shown_at: now,
+            query_reveal: (false, now),
+            query_reveal_from: 0.0,
             slide: None,
             config,
         };
@@ -444,6 +453,7 @@ impl Flint {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
+        self.sync_query_reveal();
         let Some(id) = self.window else {
             return task;
         };
@@ -798,6 +808,7 @@ impl Flint {
         self.slide = None;
         self.now = Instant::now();
         self.shown_at = self.now - FADE_HEAD_START;
+        self.snap_query_reveal();
         for provider in &mut self.providers {
             provider.shown();
         }
@@ -1605,7 +1616,49 @@ impl Flint {
             && (self.now < self.shown_at + FADE_IN
                 || self
                     .slide
-                    .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE))
+                    .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE)
+                || self.query_progress() != (if self.query_reveal.0 { 1.0 } else { 0.0 }))
+    }
+
+    fn query_visible(&self) -> bool {
+        query_is_visible(
+            &self.query,
+            &self.action_query,
+            self.aim.as_ref().map(|aim| aim.query.as_str()),
+            self.mode.is_some(),
+            !self.levels.is_empty(),
+        )
+    }
+
+    fn sync_query_reveal(&mut self) {
+        let visible = self.query_visible();
+        if visible == self.query_reveal.0 {
+            return;
+        }
+        self.now = Instant::now();
+        let from = self.query_progress();
+        self.query_reveal = (visible, self.now);
+        self.query_reveal_from = from;
+    }
+
+    fn snap_query_reveal(&mut self) {
+        let visible = self.query_visible();
+        self.query_reveal = (visible, self.now);
+        self.query_reveal_from = if visible { 1.0 } else { 0.0 };
+    }
+
+    fn query_progress(&self) -> f32 {
+        query_progress_value(
+            self.query_reveal.0,
+            self.query_reveal_from,
+            self.query_reveal.1,
+            self.now,
+            self.config.animations,
+        )
+    }
+
+    fn query_slot_height(&self) -> f32 {
+        (QUERY_HEIGHT + QUERY_GAP) * self.query_progress()
     }
 
     /// Progress of the fade-in, 0 to 1.
@@ -1658,7 +1711,7 @@ impl Flint {
             // Never wider than the surface leaves room for.
             (tiles * TILE_WIDTH + (tiles - 1.0) * TILE_GAP + 2.0 * CARD_PADDING)
                 .min(self.config.width),
-            QUERY_HEIGHT + QUERY_GAP + TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
+            self.query_slot_height() + TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
         )
     }
 
@@ -1800,7 +1853,13 @@ impl Flint {
             };
             tile_row = tile_row.push(self.tile(Pane::Target, target, p));
         }
-        let mut tiles = column![self.query_line(p), tile_row].spacing(QUERY_GAP);
+        let query_progress = self.query_progress();
+        let query_slot = Element::new(ClippedSlot {
+            content: self.query_line(self.palette, fade * query_progress),
+            height: self.query_slot_height() + QUERY_FOCUS_SHIM,
+            offset_y: -QUERY_HEIGHT * (1.0 - query_progress),
+        });
+        let mut tiles = column![query_slot, tile_row].spacing(iced::Pixels(-QUERY_FOCUS_SHIM));
         if self.config.key_hints {
             let mut hints = row![].spacing(16).align_y(Alignment::Center);
             if self.pane == Pane::Subject {
@@ -1827,7 +1886,7 @@ impl Flint {
             }
             tiles = tiles.push(
                 container(hints)
-                    .height(HINTS_HEIGHT - QUERY_GAP)
+                    .height(HINTS_HEIGHT + QUERY_FOCUS_SHIM)
                     .align_y(Alignment::End)
                     .center_x(Length::Fill),
             );
@@ -1876,7 +1935,7 @@ impl Flint {
     }
 
     /// What the focused tile is filtered by, large, above the tiles.
-    fn query_line(&self, p: Palette) -> Element<'_, Message> {
+    fn query_line(&self, p: Palette, alpha: f32) -> Element<'_, Message> {
         let typed = match self.pane {
             Pane::Subject => self.query.as_str(),
             Pane::Action => self.action_query.as_str(),
@@ -1909,11 +1968,11 @@ impl Flint {
             .style(move |_, _| text_input::Style {
                 background: Background::Color(Color::TRANSPARENT),
                 border: Border::default(),
-                icon: p.text,
-                placeholder: p.tertiary(),
-                value: p.text,
+                icon: with_opacity(p.text, alpha),
+                placeholder: with_opacity(p.tertiary(), alpha),
+                value: with_opacity(p.text, alpha),
                 selection: Color {
-                    a: 0.35,
+                    a: 0.35 * alpha,
                     ..p.accent
                 },
             });
@@ -1922,7 +1981,7 @@ impl Flint {
                 // A click on the glyph would otherwise take focus from the field.
                 mouse_area(svg(self.search_icon.clone()).width(20).height(20).style(
                     move |_, _| svg::Style {
-                        color: Some(mix(p.panel, p.text, 0.45)),
+                        color: Some(with_opacity(mix(p.panel, p.text, 0.45), alpha)),
                     }
                 ),)
                 .on_press(Message::Pane(self.pane)),
@@ -2515,6 +2574,187 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+fn with_opacity(mut color: Color, opacity: f32) -> Color {
+    color.a *= opacity;
+    color
+}
+
+struct ClippedSlot<'a, Message> {
+    content: Element<'a, Message>,
+    height: f32,
+    offset_y: f32,
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for ClippedSlot<'a, Message> {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fixed(self.height))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(self.content.as_widget())]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &advanced::layout::Limits,
+    ) -> advanced::layout::Node {
+        let child =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &limits.loose());
+        let child = child.move_to((0.0, self.offset_y));
+        let size = limits.resolve(Length::Fill, Length::Fixed(self.height), child.size());
+
+        advanced::layout::Node::with_children(size, vec![child])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn advanced::Clipboard,
+        shell: &mut advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        let cursor = if cursor.is_over(layout.bounds()) {
+            cursor
+        } else {
+            advanced::mouse::Cursor::Unavailable
+        };
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout.children().next().unwrap(),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> advanced::mouse::Interaction {
+        if !cursor.is_over(layout.bounds()) {
+            return advanced::mouse::Interaction::None;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout.children().next().unwrap(),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &advanced::renderer::Style,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let Some(viewport) = bounds.intersection(viewport) else {
+            return;
+        };
+
+        renderer.with_layer(viewport, |renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout.children().next().unwrap(),
+                cursor,
+                &viewport,
+            );
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+fn query_is_visible(
+    query: &str,
+    action_query: &str,
+    aim_query: Option<&str>,
+    mode: bool,
+    has_levels: bool,
+) -> bool {
+    !query.is_empty()
+        || !action_query.is_empty()
+        || aim_query.is_some_and(|query| !query.is_empty())
+        || mode
+        || has_levels
+}
+
+fn query_progress_value(
+    visible: bool,
+    from: f32,
+    changed_at: Instant,
+    now: Instant,
+    animations: bool,
+) -> f32 {
+    let target = if visible { 1.0 } else { 0.0 };
+    if !animations {
+        return target;
+    }
+
+    let progress =
+        now.saturating_duration_since(changed_at).as_secs_f32() / QUERY_SLIDE.as_secs_f32();
+    let from = from.clamp(0.0, 1.0);
+    from + (target - from) * ease_out(progress)
+}
+
 /// Splits `title` into spans, drawing the chars at `highlight` in the accent color.
 fn title_spans(
     title: &str,
@@ -2651,6 +2891,40 @@ mod tests {
     use ::image::{Delay, Frame, Rgba, RgbaImage};
 
     use super::*;
+
+    #[test]
+    fn query_visibility_tracks_queries_modes_and_levels() {
+        assert!(!query_is_visible("", "", None, false, false));
+        assert!(query_is_visible("f", "", None, false, false));
+        assert!(query_is_visible("", "f", None, false, false));
+        assert!(query_is_visible("", "", Some("f"), false, false));
+        assert!(query_is_visible("", "", None, true, false));
+        assert!(query_is_visible("", "", None, false, true));
+    }
+
+    #[test]
+    fn query_progress_snaps_when_animations_are_disabled() {
+        let now = Instant::now();
+
+        assert_eq!(query_progress_value(true, 0.0, now, now, false), 1.0);
+        assert_eq!(query_progress_value(false, 1.0, now, now, false), 0.0);
+    }
+
+    #[test]
+    fn query_progress_reverses_from_its_current_value() {
+        let start = Instant::now();
+        let reversal = start + Duration::from_millis(40);
+        let current = query_progress_value(true, 0.0, start, reversal, true);
+
+        assert_eq!(
+            query_progress_value(false, current, reversal, reversal, true),
+            current
+        );
+        assert_eq!(
+            query_progress_value(false, current, reversal, reversal + QUERY_SLIDE, true),
+            0.0
+        );
+    }
 
     fn enter_event(repeat: bool) -> keyboard::Event {
         enter_event_with(repeat, keyboard::Modifiers::default())
