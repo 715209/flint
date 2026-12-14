@@ -7,6 +7,8 @@ use iced::Color;
 pub struct Palette {
     pub panel: Color,
     pub border: Color,
+    /// Width of the border around a panel.
+    pub rim: f32,
     pub divider: Color,
     pub text: Color,
     pub selected: Color,
@@ -24,10 +26,15 @@ pub struct Palette {
 impl Palette {
     pub fn new(config: &Config) -> Self {
         let accent = parse_hex(&config.accent).unwrap_or(Color::from_rgb8(0x7f, 0xc8, 0xff));
-        let mut palette = match config.theme {
-            ThemeMode::Dark => Self {
+        let theme = match config.theme {
+            ThemeMode::Auto => crate::appearance::preferred().unwrap_or(ThemeMode::Dark),
+            theme => theme,
+        };
+        let mut palette = match theme {
+            ThemeMode::Auto | ThemeMode::Dark => Self {
                 panel: Color::from_rgb8(0x1e, 0x1e, 0x21),
                 border: Color::WHITE,
+                rim: 1.0,
                 divider: Color::WHITE,
                 text: Color::from_rgb8(0xf2, 0xf2, 0xf4),
                 selected: Color::WHITE,
@@ -40,6 +47,9 @@ impl Palette {
             ThemeMode::Light => Self {
                 panel: Color::from_rgb8(0xf8, 0xf8, 0xfa),
                 border: Color::BLACK,
+                // A hairline around a rounded corner comes out stepped, and it shows on a
+                // light panel; the shadow outlines it instead.
+                rim: 0.0,
                 divider: Color::BLACK,
                 text: Color::from_rgb8(0x1b, 0x1b, 0x1d),
                 selected: Color::BLACK,
@@ -52,8 +62,8 @@ impl Palette {
         };
         // Tints are mixed into the panel color rather than drawn see-through on top of it;
         // the resting tile is the exception, so the background shows through it too.
-        let (tile, selected, border, divider) = match config.theme {
-            ThemeMode::Dark => (0.11, 0.32, 0.14, 0.08),
+        let (tile, selected, border, divider) = match theme {
+            ThemeMode::Auto | ThemeMode::Dark => (0.11, 0.32, 0.14, 0.08),
             ThemeMode::Light => (0.05, 0.16, 0.12, 0.07),
         };
         let panel = palette.panel;

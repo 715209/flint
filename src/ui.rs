@@ -79,6 +79,15 @@ const FADE_HEAD_START: Duration = Duration::from_millis(25);
 /// Distance the panel rises while fading in.
 const FADE_RISE: f32 = 6.0;
 const SELECTION_SLIDE: Duration = Duration::from_millis(70);
+/// How small the panels start when the launcher opens, and how long they take to settle.
+const OPEN_SCALE: f32 = 0.96;
+const OPEN_SETTLE: Duration = Duration::from_millis(150);
+/// How faint the subject tile's content starts when the result in it changes.
+const TILE_FADE_FROM: f32 = 0.3;
+const TILE_FADE: Duration = Duration::from_millis(90);
+const LIST_FADE: Duration = Duration::from_millis(80);
+const ROW_ICON: f32 = 30.0;
+const ACTION_ICON: f32 = 28.0;
 /// Time given to the compositor to take the launcher off screen before a capture.
 const HIDE_SETTLE: Duration = Duration::from_millis(80);
 const MAX_PREVIEW_FRAMES: usize = 150;
@@ -295,6 +304,7 @@ struct Flint {
     usage: Usage,
     compositor: Option<Arc<dyn Compositor>>,
     search_icon: svg::Handle,
+    glyphs: Glyphs,
     _notify: Notify,
     dmenu: Dmenu,
     providers: Vec<Box<dyn Provider>>,
@@ -339,11 +349,16 @@ struct Flint {
     query_reveal_from: f32,
     /// Where the selection highlight slides from: its y offset and start time.
     slide: Option<(f32, Instant)>,
+    /// The [`Row::id`] in the subject tile after the last message, and when it changed.
+    subject_fade: (Option<String>, Instant),
+    /// Whether the list was open after the last message, and when it last opened.
+    list_fade: (bool, Instant),
 }
 
 impl Flint {
     fn boot() -> (Self, Task<Message>) {
         let config = Config::load();
+        crate::appearance::watch();
         let notify = Notify::new();
         let preview_notify = PreviewNotify::new();
         let dmenu = Dmenu::default();
@@ -358,6 +373,7 @@ impl Flint {
             search_icon: svg::Handle::from_memory(
                 include_bytes!("../assets/icons/search.svg").as_slice(),
             ),
+            glyphs: Glyphs::new(),
             _notify: notify,
             dmenu,
             providers,
@@ -388,6 +404,8 @@ impl Flint {
             query_reveal: (false, now),
             query_reveal_from: 0.0,
             slide: None,
+            subject_fade: (None, now),
+            list_fade: (false, now),
             config,
         };
         let task = state.reindex();
@@ -454,6 +472,7 @@ impl Flint {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         self.sync_query_reveal();
+        self.sync_motion();
         let Some(id) = self.window else {
             return task;
         };
@@ -813,6 +832,9 @@ impl Flint {
             provider.shown();
         }
         self.refresh();
+        // The opening animation covers what is there from the start.
+        self.subject_fade = (self.subject_id(), self.now - TILE_FADE);
+        self.list_fade = (self.list_open, self.now - LIST_FADE);
 
         let (width, height) = self.surface_size();
         self.blur = self.blur_option();
@@ -1613,7 +1635,9 @@ impl Flint {
 
     fn animating(&self) -> bool {
         self.config.animations
-            && (self.now < self.shown_at + FADE_IN
+            && (self.now < self.shown_at + FADE_IN.max(OPEN_SETTLE)
+                || self.now < self.subject_fade.1 + TILE_FADE
+                || self.now < self.list_fade.1 + LIST_FADE
                 || self
                     .slide
                     .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE)
@@ -1628,6 +1652,40 @@ impl Flint {
             self.mode.is_some(),
             !self.levels.is_empty(),
         )
+    }
+
+    fn subject_id(&self) -> Option<String> {
+        self.rows.get(self.selected).map(|row| row.id.clone())
+    }
+
+    /// Starts the subject tile fading when the result in it changes, and the list fading
+    /// in when it opens.
+    fn sync_motion(&mut self) {
+        if self.list_open != self.list_fade.0 {
+            self.now = Instant::now();
+            self.list_fade = (self.list_open, self.now);
+        }
+        let subject = self.subject_id();
+        if subject != self.subject_fade.0 {
+            self.now = Instant::now();
+            self.subject_fade = (subject, self.now);
+        }
+    }
+
+    fn progress_since(&self, start: Instant, duration: Duration) -> f32 {
+        if !self.config.animations {
+            return 1.0;
+        }
+        ease_out(self.now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32())
+    }
+
+    fn open_scale(&self) -> f32 {
+        OPEN_SCALE + (1.0 - OPEN_SCALE) * self.progress_since(self.shown_at, OPEN_SETTLE)
+    }
+
+    fn subject_alpha(&self) -> f32 {
+        TILE_FADE_FROM
+            + (1.0 - TILE_FADE_FROM) * self.progress_since(self.subject_fade.1, TILE_FADE)
     }
 
     fn sync_query_reveal(&mut self) {
@@ -1778,15 +1836,21 @@ impl Flint {
         let actions = self.actions();
         let action = actions.get(self.action_selected).copied();
 
+        let subject_alpha = self.subject_alpha();
         let subject: Element<'_, Message> = match selected {
             Some(row) => column![
-                self.tile_icon(row, p, fade),
+                self.tile_icon(row, p, fade * subject_alpha),
                 container(
-                    rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
-                        .on_link_click(|never: std::convert::Infallible| match never {})
-                        .size(15)
-                        .font(INTER_MEDIUM)
-                        .wrapping(Wrapping::None),
+                    rich_text(title_spans(
+                        &row.title,
+                        &row.highlight,
+                        with_opacity(p.accent_text, subject_alpha),
+                    ))
+                    .on_link_click(|never: std::convert::Infallible| match never {})
+                    .size(15)
+                    .font(INTER_MEDIUM)
+                    .color(with_opacity(p.text, subject_alpha))
+                    .wrapping(Wrapping::None),
                 )
                 .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
                 .clip(true),
@@ -1794,7 +1858,7 @@ impl Flint {
                 container(
                     text(&row.detail)
                         .size(12)
-                        .color(p.secondary())
+                        .color(with_opacity(p.secondary(), subject_alpha))
                         .wrapping(Wrapping::None),
                 )
                 .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
@@ -1814,11 +1878,19 @@ impl Flint {
             None => text("No results").size(14).color(p.dim(0.45)).into(),
         };
         let verb: Element<'_, Message> = match (selected, action) {
-            (Some(_), Some(action)) => text(action.label)
-                .size(17)
-                .font(INTER_SEMIBOLD)
-                .center()
-                .into(),
+            (Some(_), Some(action)) => column![
+                svg(self.glyphs.action(action.label))
+                    .width(ACTION_ICON)
+                    .height(ACTION_ICON)
+                    .opacity(fade)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.6)),
+                    }),
+                text(action.label).size(17).font(INTER_SEMIBOLD).center(),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center)
+            .into(),
             (Some(_), None) => text("No actions").size(14).color(p.dim(0.45)).into(),
             (None, _) => Space::new().into(),
         };
@@ -1907,6 +1979,8 @@ impl Flint {
         .align_x(Alignment::Center);
 
         if self.list_open {
+            let fade = fade * self.progress_since(self.list_fade.1, LIST_FADE);
+            let p = self.palette.faded(fade);
             let list: Element<'_, Message> = if self.pane == Pane::Target {
                 self.choice_list(&choices, p)
             } else if self.pane == Pane::Action {
@@ -1927,11 +2001,14 @@ impl Flint {
             );
         }
 
-        container(content)
-            .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
-            .center_x(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        Element::new(Scaled {
+            content: container(content)
+                .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
+                .center_x(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            scale: self.open_scale(),
+        })
     }
 
     /// What the focused tile is filtered by, large, above the tiles.
@@ -2038,7 +2115,20 @@ impl Flint {
                     color: Some(mix(p.panel, p.text, 0.6)),
                 })
                 .into(),
-            Icon::None => Space::new().width(TILE_ICON).height(TILE_ICON).into(),
+            Icon::None if self.dmenu.is_pending() => {
+                Space::new().width(TILE_ICON).height(TILE_ICON).into()
+            }
+            Icon::None => container(
+                svg(self.glyphs.generic.clone())
+                    .width(TILE_ICON * 0.75)
+                    .height(TILE_ICON * 0.75)
+                    .opacity(fade)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.45)),
+                    }),
+            )
+            .center(TILE_ICON)
+            .into(),
         }
     }
 
@@ -2285,22 +2375,35 @@ impl Flint {
 
         let icon: Element<'_, Message> = match &row.icon {
             Icon::Image(handle) => image(handle.clone())
-                .width(26)
-                .height(26)
+                .width(ROW_ICON)
+                .height(ROW_ICON)
                 .opacity(fade)
                 .into(),
             Icon::Symbol(handle) => container(
                 svg(handle.clone())
-                    .width(20)
-                    .height(20)
+                    .width(22)
+                    .height(22)
                     .opacity(fade)
                     .style(move |_, _| svg::Style {
                         color: Some(mix(p.panel, p.text, 0.6)),
                     }),
             )
-            .center(26)
+            .center(ROW_ICON)
             .into(),
-            Icon::None => Space::new().width(26).height(26).into(),
+            Icon::None if self.dmenu.is_pending() => {
+                Space::new().width(ROW_ICON).height(ROW_ICON).into()
+            }
+            Icon::None => container(
+                svg(self.glyphs.generic.clone())
+                    .width(22)
+                    .height(22)
+                    .opacity(fade)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.4)),
+                    }),
+            )
+            .center(ROW_ICON)
+            .into(),
         };
 
         let title = rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
@@ -2313,11 +2416,15 @@ impl Flint {
             .line_height(LineHeight::Absolute(20.0.into()))
             .color(p.secondary())
             .wrapping(Wrapping::None);
-        let kind = text(row.kind).size(12).color(if selected {
-            p.secondary()
-        } else {
-            p.tertiary()
-        });
+        // A run of rows of one kind is labelled once, on its first visible row.
+        let repeats = i > self.scroll && self.rows[i - 1].kind == row.kind;
+        let kind = text(if repeats { "" } else { row.kind })
+            .size(12)
+            .color(if selected {
+                p.secondary()
+            } else {
+                p.tertiary()
+            });
 
         let mut content = row![
             icon,
@@ -2537,7 +2644,7 @@ fn panel_style(p: Palette) -> container::Style {
                 .add_stop(0.35, p.panel)
                 .into(),
         )),
-        border: border::rounded(PANEL_RADIUS).color(p.border).width(1),
+        border: border::rounded(PANEL_RADIUS).color(p.border).width(p.rim),
         shadow: Shadow {
             color: p.shadow_near,
             offset: Vector::new(0.0, 1.0),
@@ -2723,6 +2830,191 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for ClippedSl
     }
 }
 
+/// Draws its content scaled about the middle of its top edge; everything else passes
+/// straight through.
+struct Scaled<'a, Message> {
+    content: Element<'a, Message>,
+    scale: f32,
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for Scaled<'a, Message> {
+    fn tag(&self) -> advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &advanced::layout::Limits,
+    ) -> advanced::layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn advanced::Clipboard,
+        shell: &mut advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> advanced::mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &advanced::renderer::Style,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        if self.scale >= 1.0 {
+            return self
+                .content
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+        let bounds = layout.bounds();
+        let anchor = Vector::new(bounds.center_x(), bounds.y + SHADOW_MARGIN);
+        let transformation = iced::Transformation::translate(anchor.x, anchor.y)
+            * iced::Transformation::scale(self.scale)
+            * iced::Transformation::translate(-anchor.x, -anchor.y);
+        renderer.with_layer(*viewport, |renderer| {
+            renderer.with_transformation(transformation, |renderer| {
+                self.content
+                    .as_widget()
+                    .draw(tree, renderer, theme, style, layout, cursor, viewport);
+            });
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+/// The glyphs flint draws itself: one per kind of action, and one for a result that has
+/// no icon.
+struct Glyphs {
+    generic: svg::Handle,
+    actions: [svg::Handle; 10],
+}
+
+impl Glyphs {
+    fn new() -> Self {
+        let load = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
+        Self {
+            generic: load(include_bytes!("../assets/icons/generic.svg")),
+            actions: [
+                load(include_bytes!("../assets/icons/action-run.svg")),
+                load(include_bytes!("../assets/icons/action-open.svg")),
+                load(include_bytes!("../assets/icons/action-copy.svg")),
+                load(include_bytes!("../assets/icons/action-paste.svg")),
+                load(include_bytes!("../assets/icons/action-remove.svg")),
+                load(include_bytes!("../assets/icons/action-close.svg")),
+                load(include_bytes!("../assets/icons/action-save.svg")),
+                load(include_bytes!("../assets/icons/action-window.svg")),
+                load(include_bytes!("../assets/icons/action-capture.svg")),
+                load(include_bytes!("../assets/icons/action-swap.svg")),
+            ],
+        }
+    }
+
+    fn action(&self, label: &str) -> svg::Handle {
+        self.actions[action_glyph(label)].clone()
+    }
+}
+
+/// Which of [`Glyphs::actions`] stands for an action, going by the words of its label.
+fn action_glyph(label: &str) -> usize {
+    let label = label.to_lowercase();
+    let has = |words: &[&str]| {
+        label
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| words.contains(&word))
+    };
+    if has(&["copy"]) {
+        2
+    } else if has(&["paste", "type", "place"]) {
+        3
+    } else if has(&["delete", "forget", "remove", "unpair"]) {
+        4
+    } else if has(&["close", "cancel", "disconnect", "quit", "stop"]) {
+        5
+    } else if has(&["save", "download"]) {
+        6
+    } else if has(&["screenshot", "capture"]) {
+        8
+    } else if has(&["swap", "toggle", "switch"]) {
+        9
+    } else if has(&["focus", "move", "send", "window"]) {
+        7
+    } else if has(&["open", "show", "search", "go", "browse"]) {
+        1
+    } else {
+        0
+    }
+}
+
 fn query_is_visible(
     query: &str,
     action_query: &str,
@@ -2891,6 +3183,18 @@ mod tests {
     use ::image::{Delay, Frame, Rgba, RgbaImage};
 
     use super::*;
+
+    #[test]
+    fn action_glyphs_go_by_the_words_of_the_label() {
+        assert_eq!(action_glyph("Open"), 1);
+        assert_eq!(action_glyph("Copy link"), 2);
+        assert_eq!(action_glyph("Type into Window"), 3);
+        assert_eq!(action_glyph("Toggle Fullscreen"), 9);
+        assert_eq!(action_glyph("Send to…"), 7);
+        assert_eq!(action_glyph("Run"), 0);
+        // "Copy" is a word in the label, not a substring of one.
+        assert_eq!(action_glyph("Photocopy"), 0);
+    }
 
     #[test]
     fn query_visibility_tracks_queries_modes_and_levels() {
