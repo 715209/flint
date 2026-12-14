@@ -54,11 +54,12 @@ impl Palette {
             ThemeMode::Dark => (0.11, 0.30, 0.14, 0.08),
             ThemeMode::Light => (0.05, 0.24, 0.12, 0.07),
         };
-        // Tile, border, and divider tints let the wallpaper show through the panel.
+        // Tiles let the wallpaper show through the panel; the selection and the rim stay solid,
+        // since a translucent rim reads as a light outline against what is behind the panel.
         let panel = palette.panel;
         palette.tile.a = tile;
         palette.selected = mix(panel, palette.selected, selected);
-        palette.border.a = border;
+        palette.border = mix(panel, palette.border, border);
         palette.divider.a = divider;
         palette.panel.a = config.opacity.clamp(0.0, 1.0);
         palette
@@ -132,25 +133,16 @@ mod tests {
         });
         assert_eq!(dark.panel.a, 0.5);
         assert_eq!(dark.text.a, 1.0);
-        assert_eq!(
-            (dark.tile.a, dark.border.a, dark.divider.a),
-            (0.11, 0.14, 0.08)
-        );
+        assert_eq!((dark.tile.a, dark.divider.a), (0.11, 0.08));
+        assert_eq!(dark.border.a, 1.0);
         assert_eq!(dark.selected.a, 1.0);
         assert_eq!(dark.selected, mix(dark.panel, dark.accent, 0.30));
-        assert!(
-            [dark.tile, dark.border, dark.divider]
-                .iter()
-                .all(|color| color.a < 1.0)
-        );
+        assert!([dark.tile, dark.divider].iter().all(|color| color.a < 1.0));
         let light = Palette::new(&Config {
             theme: ThemeMode::Light,
             ..Config::default()
         });
-        assert_eq!(
-            (light.tile.a, light.border.a, light.divider.a),
-            (0.05, 0.12, 0.07)
-        );
+        assert_eq!((light.tile.a, light.divider.a), (0.05, 0.07));
         assert_eq!(light.selected.a, 1.0);
         assert_eq!(light.selected, mix(light.panel, light.accent, 0.24));
     }
