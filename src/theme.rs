@@ -54,9 +54,10 @@ impl Palette {
             ThemeMode::Dark => (0.11, 0.30, 0.14, 0.08),
             ThemeMode::Light => (0.05, 0.24, 0.12, 0.07),
         };
-        // These translucent tints let the wallpaper show through the panel.
+        // Tile, border, and divider tints let the wallpaper show through the panel.
+        let panel = palette.panel;
         palette.tile.a = tile;
-        palette.selected.a = selected;
+        palette.selected = mix(panel, palette.selected, selected);
         palette.border.a = border;
         palette.divider.a = divider;
         palette.panel.a = config.opacity.clamp(0.0, 1.0);
@@ -101,6 +102,14 @@ impl Palette {
     }
 }
 
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+    )
+}
+
 fn parse_hex(s: &str) -> Option<Color> {
     let s = s.strip_prefix('#')?;
     if s.len() != 6 {
@@ -115,7 +124,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_tints_are_translucent_and_text_stays_opaque() {
+    fn palette_tints_are_translucent_and_selected_and_text_stay_opaque() {
         let dark = Palette::new(&Config {
             opacity: 0.5,
             theme: ThemeMode::Dark,
@@ -124,11 +133,13 @@ mod tests {
         assert_eq!(dark.panel.a, 0.5);
         assert_eq!(dark.text.a, 1.0);
         assert_eq!(
-            (dark.tile.a, dark.selected.a, dark.border.a, dark.divider.a),
-            (0.11, 0.30, 0.14, 0.08)
+            (dark.tile.a, dark.border.a, dark.divider.a),
+            (0.11, 0.14, 0.08)
         );
+        assert_eq!(dark.selected.a, 1.0);
+        assert_eq!(dark.selected, mix(dark.panel, dark.accent, 0.30));
         assert!(
-            [dark.tile, dark.selected, dark.border, dark.divider]
+            [dark.tile, dark.border, dark.divider]
                 .iter()
                 .all(|color| color.a < 1.0)
         );
@@ -137,14 +148,11 @@ mod tests {
             ..Config::default()
         });
         assert_eq!(
-            (
-                light.tile.a,
-                light.selected.a,
-                light.border.a,
-                light.divider.a
-            ),
-            (0.05, 0.24, 0.12, 0.07)
+            (light.tile.a, light.border.a, light.divider.a),
+            (0.05, 0.12, 0.07)
         );
+        assert_eq!(light.selected.a, 1.0);
+        assert_eq!(light.selected, mix(light.panel, light.accent, 0.24));
     }
 
     #[test]
