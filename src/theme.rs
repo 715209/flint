@@ -82,20 +82,6 @@ impl Palette {
         self
     }
 
-    pub fn over_panel(&self, tint: Color) -> Color {
-        let panel_alpha = self.panel.a * (1.0 - tint.a);
-        let alpha = tint.a + panel_alpha;
-        if alpha == 0.0 {
-            return Color::TRANSPARENT;
-        }
-        Color::from_rgba(
-            (tint.r * tint.a + self.panel.r * panel_alpha) / alpha,
-            (tint.g * tint.a + self.panel.g * panel_alpha) / alpha,
-            (tint.b * tint.a + self.panel.b * panel_alpha) / alpha,
-            alpha,
-        )
-    }
-
     /// Text that supports a title: details, the typed query when it is not the focus.
     pub fn secondary(&self) -> Color {
         self.dim(0.6)
@@ -146,13 +132,6 @@ mod tests {
                 .iter()
                 .all(|color| color.a < 1.0)
         );
-        let selected_over_panel = dark.over_panel(dark.selected);
-        assert_eq!(
-            selected_over_panel.a,
-            dark.selected.a + dark.panel.a * (1.0 - dark.selected.a)
-        );
-        assert!(selected_over_panel.a < 1.0);
-
         let light = Palette::new(&Config {
             theme: ThemeMode::Light,
             ..Config::default()
