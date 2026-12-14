@@ -2014,7 +2014,11 @@ impl Flint {
                 .height(TILE_HEIGHT)
                 .padding(CARD_PADDING)
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(if focused { p.selected } else { p.tile })),
+                    background: Some(Background::Color(if focused {
+                        p.over_panel(p.selected)
+                    } else {
+                        p.over_panel(p.tile)
+                    })),
                     border: border::rounded(TILE_RADIUS),
                     ..Default::default()
                 }),
@@ -2069,7 +2073,8 @@ impl Flint {
                             .padding(Padding::from([0, 10]))
                             .align_y(Alignment::Center)
                             .style(move |_| container::Style {
-                                background: selected.then_some(Background::Color(p.selected)),
+                                background: selected
+                                    .then_some(Background::Color(p.over_panel(p.selected))),
                                 border: border::rounded(ROW_RADIUS),
                                 ..Default::default()
                             }),
@@ -2110,7 +2115,8 @@ impl Flint {
                         .padding(Padding::from([0, 10]))
                         .align_y(Alignment::Center)
                         .style(move |_| container::Style {
-                            background: selected.then_some(Background::Color(p.selected)),
+                            background: selected
+                                .then_some(Background::Color(p.over_panel(p.selected))),
                             border: border::rounded(ROW_RADIUS),
                             ..Default::default()
                         }),
@@ -2145,7 +2151,7 @@ impl Flint {
                     .width(Length::Fill)
                     .height(ROW_HEIGHT)
                     .style(move |_| container::Style {
-                        background: Some(Background::Color(p.selected)),
+                        background: Some(Background::Color(p.over_panel(p.selected))),
                         border: border::rounded(ROW_RADIUS),
                         ..Default::default()
                     }),
@@ -2355,7 +2361,7 @@ impl Flint {
             container(text(key).size(11).color(p.secondary()))
                 .padding(Padding::from([1, 6]))
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(p.tile)),
+                    background: Some(Background::Color(p.over_panel(p.tile))),
                     border: border::rounded(5),
                     ..Default::default()
                 }),

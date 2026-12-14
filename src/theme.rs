@@ -50,18 +50,15 @@ impl Palette {
                 shadow_near: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
             },
         };
-        // Tints are mixed into the panel color rather than drawn see-through on top of it:
-        // translucent layers over a translucent panel blend too bright on some compositors.
         let (tile, selected, border, divider) = match config.theme {
             ThemeMode::Dark => (0.11, 0.30, 0.14, 0.08),
             ThemeMode::Light => (0.05, 0.24, 0.12, 0.07),
         };
-        let panel = palette.panel;
-        palette.tile = mix(panel, palette.tile, tile);
-        palette.selected = mix(panel, palette.selected, selected);
-        palette.border = mix(panel, palette.border, border);
-        palette.divider = mix(panel, palette.divider, divider);
-        // Only the panels are see-through; what is drawn on them stays solid.
+        // These translucent tints let the wallpaper show through the panel.
+        palette.tile.a = tile;
+        palette.selected.a = selected;
+        palette.border.a = border;
+        palette.divider.a = divider;
         palette.panel.a = config.opacity.clamp(0.0, 1.0);
         palette
     }
@@ -85,6 +82,20 @@ impl Palette {
         self
     }
 
+    pub fn over_panel(&self, tint: Color) -> Color {
+        let panel_alpha = self.panel.a * (1.0 - tint.a);
+        let alpha = tint.a + panel_alpha;
+        if alpha == 0.0 {
+            return Color::TRANSPARENT;
+        }
+        Color::from_rgba(
+            (tint.r * tint.a + self.panel.r * panel_alpha) / alpha,
+            (tint.g * tint.a + self.panel.g * panel_alpha) / alpha,
+            (tint.b * tint.a + self.panel.b * panel_alpha) / alpha,
+            alpha,
+        )
+    }
+
     /// Text that supports a title: details, the typed query when it is not the focus.
     pub fn secondary(&self) -> Color {
         self.dim(0.6)
@@ -104,14 +115,6 @@ impl Palette {
     }
 }
 
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    Color::from_rgb(
-        a.r + (b.r - a.r) * t,
-        a.g + (b.g - a.g) * t,
-        a.b + (b.b - a.b) * t,
-    )
-}
-
 fn parse_hex(s: &str) -> Option<Color> {
     let s = s.strip_prefix('#')?;
     if s.len() != 6 {
@@ -126,13 +129,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_panel_takes_the_configured_opacity() {
-        let palette = Palette::new(&Config {
+    fn palette_tints_are_translucent_and_text_stays_opaque() {
+        let dark = Palette::new(&Config {
             opacity: 0.5,
+            theme: ThemeMode::Dark,
             ..Config::default()
         });
-        assert_eq!(palette.panel.a, 0.5);
-        assert_eq!(palette.text.a, 1.0);
+        assert_eq!(dark.panel.a, 0.5);
+        assert_eq!(dark.text.a, 1.0);
+        assert_eq!(
+            (dark.tile.a, dark.selected.a, dark.border.a, dark.divider.a),
+            (0.11, 0.30, 0.14, 0.08)
+        );
+        assert!(
+            [dark.tile, dark.selected, dark.border, dark.divider]
+                .iter()
+                .all(|color| color.a < 1.0)
+        );
+        let selected_over_panel = dark.over_panel(dark.selected);
+        assert_eq!(
+            selected_over_panel.a,
+            dark.selected.a + dark.panel.a * (1.0 - dark.selected.a)
+        );
+        assert!(selected_over_panel.a < 1.0);
+
+        let light = Palette::new(&Config {
+            theme: ThemeMode::Light,
+            ..Config::default()
+        });
+        assert_eq!(
+            (
+                light.tile.a,
+                light.selected.a,
+                light.border.a,
+                light.divider.a
+            ),
+            (0.05, 0.24, 0.12, 0.07)
+        );
     }
 
     #[test]
