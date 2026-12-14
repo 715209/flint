@@ -30,7 +30,7 @@ impl Palette {
                 border: Color::WHITE,
                 divider: Color::WHITE,
                 text: Color::from_rgb8(0xf2, 0xf2, 0xf4),
-                selected: accent,
+                selected: Color::WHITE,
                 accent_text: accent,
                 accent,
                 tile: Color::WHITE,
@@ -42,7 +42,7 @@ impl Palette {
                 border: Color::BLACK,
                 divider: Color::BLACK,
                 text: Color::from_rgb8(0x1b, 0x1b, 0x1d),
-                selected: accent,
+                selected: Color::BLACK,
                 accent_text: Color::from_rgb(accent.r * 0.55, accent.g * 0.55, accent.b * 0.55),
                 accent,
                 tile: Color::BLACK,
@@ -53,8 +53,8 @@ impl Palette {
         // Tints are mixed into the panel color rather than drawn see-through on top of it;
         // the resting tile is the exception, so the background shows through it too.
         let (tile, selected, border, divider) = match config.theme {
-            ThemeMode::Dark => (0.11, 0.30, 0.14, 0.08),
-            ThemeMode::Light => (0.05, 0.24, 0.12, 0.07),
+            ThemeMode::Dark => (0.11, 0.32, 0.14, 0.08),
+            ThemeMode::Light => (0.05, 0.16, 0.12, 0.07),
         };
         let panel = palette.panel;
         palette.tile = overlay(panel, palette.tile, tile);
