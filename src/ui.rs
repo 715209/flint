@@ -82,7 +82,6 @@ const SELECTION_SLIDE: Duration = Duration::from_millis(70);
 /// How small the panels start when the launcher opens, and how long they take to settle.
 const OPEN_SCALE: f32 = 0.96;
 const OPEN_SETTLE: Duration = Duration::from_millis(150);
-const LIST_GROW: Duration = Duration::from_millis(110);
 /// How faint the subject tile's content starts when the result in it changes.
 const TILE_FADE_FROM: f32 = 0.3;
 const TILE_FADE: Duration = Duration::from_millis(90);
@@ -349,8 +348,6 @@ struct Flint {
     query_reveal_from: f32,
     /// Where the selection highlight slides from: its y offset and start time.
     slide: Option<(f32, Instant)>,
-    /// Whether the list was open after the last message, and when it last opened.
-    list_grow: (bool, Instant),
     /// The [`Row::id`] in the subject tile after the last message, and when it changed.
     subject_fade: (Option<String>, Instant),
 }
@@ -404,7 +401,6 @@ impl Flint {
             query_reveal: (false, now),
             query_reveal_from: 0.0,
             slide: None,
-            list_grow: (false, now),
             subject_fade: (None, now),
             config,
         };
@@ -833,7 +829,6 @@ impl Flint {
         }
         self.refresh();
         // The opening animation covers what is there from the start.
-        self.list_grow = (self.list_open, self.now - LIST_GROW);
         self.subject_fade = (self.subject_id(), self.now - TILE_FADE);
 
         let (width, height) = self.surface_size();
@@ -1636,7 +1631,6 @@ impl Flint {
     fn animating(&self) -> bool {
         self.config.animations
             && (self.now < self.shown_at + FADE_IN.max(OPEN_SETTLE)
-                || self.now < self.list_grow.1 + LIST_GROW
                 || self.now < self.subject_fade.1 + TILE_FADE
                 || self
                     .slide
@@ -1661,10 +1655,6 @@ impl Flint {
     /// Starts the list growing when it opens and the subject tile fading when the result
     /// in it changes.
     fn sync_motion(&mut self) {
-        if self.list_open != self.list_grow.0 {
-            self.now = Instant::now();
-            self.list_grow = (self.list_open, self.now);
-        }
         let subject = self.subject_id();
         if subject != self.subject_fade.0 {
             self.now = Instant::now();
@@ -1800,7 +1790,7 @@ impl Flint {
         } else {
             self.rows.len().min(visible) as f32 * ROW_HEIGHT
         };
-        (content + 2.0 * LIST_PADDING) * self.progress_since(self.list_grow.1, LIST_GROW)
+        content + 2.0 * LIST_PADDING
     }
 
     /// The area behind the panels, for compositors that blur on request.
