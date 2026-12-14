@@ -50,18 +50,17 @@ impl Palette {
                 shadow_near: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
             },
         };
-        // Tints are mixed into the panel color rather than drawn see-through on top of it:
-        // translucent layers over a translucent panel blend too bright on some compositors.
+        // Tints are mixed into the panel color rather than drawn see-through on top of it;
+        // the resting tile is the exception, so the background shows through it too.
         let (tile, selected, border, divider) = match config.theme {
             ThemeMode::Dark => (0.11, 0.30, 0.14, 0.08),
             ThemeMode::Light => (0.05, 0.24, 0.12, 0.07),
         };
         let panel = palette.panel;
-        palette.tile = mix(panel, palette.tile, tile);
+        palette.tile = overlay(panel, palette.tile, tile);
         palette.selected = mix(panel, palette.selected, selected);
         palette.border = mix(panel, palette.border, border);
         palette.divider = mix(panel, palette.divider, divider);
-        // Only the panels are see-through; what is drawn on them stays solid.
         palette.panel.a = config.opacity.clamp(0.0, 1.0);
         palette
     }
@@ -112,6 +111,42 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
+/// `tint` at the opacity that, drawn over `base`, looks like `mix(base, tint, t)`. The
+/// renderer blends in linear light, where a layer at opacity `t` comes out far brighter
+/// than the same mix of sRGB values, so the opacity is solved for in linear light.
+fn overlay(base: Color, tint: Color, t: f32) -> Color {
+    let target = mix(base, tint, t);
+    let channels = [
+        (base.r, tint.r, target.r),
+        (base.g, tint.g, target.g),
+        (base.b, tint.b, target.b),
+    ];
+    let alpha = channels
+        .iter()
+        .map(|&(base, tint, target)| {
+            let (base, tint, target) = (linear(base), linear(tint), linear(target));
+            if (tint - base).abs() < f32::EPSILON {
+                t
+            } else {
+                (target - base) / (tint - base)
+            }
+        })
+        .sum::<f32>()
+        / 3.0;
+    Color {
+        a: alpha.clamp(0.0, 1.0),
+        ..tint
+    }
+}
+
+fn linear(channel: f32) -> f32 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 fn parse_hex(s: &str) -> Option<Color> {
     let s = s.strip_prefix('#')?;
     if s.len() != 6 {
@@ -133,6 +168,27 @@ mod tests {
         });
         assert_eq!(palette.panel.a, 0.5);
         assert_eq!(palette.text.a, 1.0);
+    }
+
+    #[test]
+    fn the_resting_tile_is_see_through_and_the_selection_is_solid() {
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = Palette::new(&Config {
+                theme,
+                ..Config::default()
+            });
+            assert!(palette.tile.a > 0.0 && palette.tile.a < 0.2);
+            assert_eq!(palette.selected.a, 1.0);
+            assert_eq!(palette.border.a, 1.0);
+        }
+    }
+
+    #[test]
+    fn an_overlay_blends_to_the_mix_in_linear_light() {
+        let base = Color::from_rgb8(0x1e, 0x1e, 0x21);
+        let over = overlay(base, Color::WHITE, 0.11);
+        let blended = over.a + (1.0 - over.a) * linear(base.r);
+        assert!((blended - linear(mix(base, Color::WHITE, 0.11).r)).abs() < 0.002);
     }
 
     #[test]
