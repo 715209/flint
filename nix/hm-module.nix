@@ -26,7 +26,7 @@ in
       default = { };
       example = lib.literalExpression ''
         {
-          theme = "dark";
+          theme = "auto";
           accent = "#7fc8ff";
           width = 640;
           max_results = 8;

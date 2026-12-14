@@ -1183,6 +1183,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-wlr",
  "wl-clipboard-rs",
+ "zbus",
 ]
 
 [[package]]
