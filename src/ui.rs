@@ -1919,12 +1919,13 @@ impl Flint {
             });
         container(
             row![
-                svg(self.search_icon.clone())
-                    .width(20)
-                    .height(20)
-                    .style(move |_, _| svg::Style {
+                // A click on the glyph would otherwise take focus from the field.
+                mouse_area(svg(self.search_icon.clone()).width(20).height(20).style(
+                    move |_, _| svg::Style {
                         color: Some(mix(p.panel, p.text, 0.45)),
-                    }),
+                    }
+                ),)
+                .on_press(Message::Pane(self.pane)),
                 caret::watch(input, typed, &self.caret),
             ]
             .spacing(10)
