@@ -16,8 +16,8 @@ use iced::widget::{
     text_input,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription,
-    Task, Vector, border, font, keyboard, window,
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Radians, Shadow,
+    Subscription, Task, Vector, border, font, gradient, keyboard, window,
 };
 use iced_exwlshell::reexport::{
     Anchor, BlurOption, BlurRegion, KeyboardInteractivity, Layer, LayerSize, Margin,
@@ -47,11 +47,15 @@ use crate::usage::Usage;
 
 const INPUT_ID: &str = "query";
 const TILE_WIDTH: f32 = 176.0;
-const TILE_HEIGHT: f32 = 150.0;
+const TILE_HEIGHT: f32 = 136.0;
 const TILE_GAP: f32 = 10.0;
 const TILE_ICON: f32 = 48.0;
 const CARD_PADDING: f32 = 12.0;
 const HINTS_HEIGHT: f32 = 28.0;
+/// The line above the tiles that shows what is typed.
+const QUERY_HEIGHT: f32 = 36.0;
+const QUERY_GAP: f32 = 8.0;
+const QUERY_SIZE: f32 = 22.0;
 /// Space between the tiles and the list below them.
 const LIST_GAP: f32 = 12.0;
 const PANEL_RADIUS: f32 = 22.0;
@@ -62,7 +66,7 @@ const ROW_RADIUS: f32 = PANEL_RADIUS - LIST_PADDING;
 /// Height of the "No results" line that stands in for an empty list.
 const EMPTY_HEIGHT: f32 = 42.0;
 /// Transparent space around the panel that the shadow is drawn into.
-const SHADOW_MARGIN: f32 = 32.0;
+const SHADOW_MARGIN: f32 = 48.0;
 /// Distance from the top of the screen to the panel.
 const TOP_OFFSET: i32 = 180;
 const FADE_IN: Duration = Duration::from_millis(90);
@@ -78,6 +82,10 @@ const MAX_PREVIEW_FRAMES: usize = 150;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 
 const INTER: Font = Font::with_name("Inter");
+const INTER_MEDIUM: Font = Font {
+    weight: font::Weight::Medium,
+    ..INTER
+};
 const INTER_SEMIBOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..INTER
@@ -95,6 +103,7 @@ pub fn run() -> Result<(), iced_exwlshell::Error> {
         ..Default::default()
     })
     .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
+    .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
     .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
     .default_font(INTER)
     .antialiasing(true)
@@ -1625,7 +1634,7 @@ impl Flint {
     /// compositor resize; the panel inside it shrinks to its content.
     fn surface_size(&self) -> (u32, u32) {
         let rows = self.config.max_results.max(1) as f32;
-        let card = TILE_HEIGHT + 2.0 * CARD_PADDING + HINTS_HEIGHT + 2.0;
+        let card = QUERY_HEIGHT + QUERY_GAP + TILE_HEIGHT + 2.0 * CARD_PADDING + HINTS_HEIGHT + 2.0;
         let list = 2.0 * LIST_PADDING + rows * ROW_HEIGHT + 2.0;
         (
             (self.config.width + 2.0 * SHADOW_MARGIN) as u32,
@@ -1649,7 +1658,7 @@ impl Flint {
             // Never wider than the surface leaves room for.
             (tiles * TILE_WIDTH + (tiles - 1.0) * TILE_GAP + 2.0 * CARD_PADDING)
                 .min(self.config.width),
-            TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
+            QUERY_HEIGHT + QUERY_GAP + TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
         )
     }
 
@@ -1722,7 +1731,8 @@ impl Flint {
                 container(
                     rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
                         .on_link_click(|never: std::convert::Infallible| match never {})
-                        .size(14)
+                        .size(15)
+                        .font(INTER_MEDIUM)
                         .wrapping(Wrapping::None),
                 )
                 .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
@@ -1731,7 +1741,7 @@ impl Flint {
                 container(
                     text(&row.detail)
                         .size(12)
-                        .color(p.dim(0.45))
+                        .color(p.secondary())
                         .wrapping(Wrapping::None),
                 )
                 .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
@@ -1752,7 +1762,7 @@ impl Flint {
         };
         let verb: Element<'_, Message> = match (selected, action) {
             (Some(_), Some(action)) => text(action.label)
-                .size(16)
+                .size(17)
                 .font(INTER_SEMIBOLD)
                 .center()
                 .into(),
@@ -1790,7 +1800,7 @@ impl Flint {
             };
             tile_row = tile_row.push(self.tile(Pane::Target, target, p));
         }
-        let mut tiles = column![tile_row];
+        let mut tiles = column![self.query_line(p), tile_row].spacing(QUERY_GAP);
         if self.config.key_hints {
             let mut hints = row![].spacing(16).align_y(Alignment::Center);
             if self.pane == Pane::Subject {
@@ -1817,19 +1827,22 @@ impl Flint {
             }
             tiles = tiles.push(
                 container(hints)
-                    .height(HINTS_HEIGHT)
+                    .height(HINTS_HEIGHT - QUERY_GAP)
                     .align_y(Alignment::End)
                     .center_x(Length::Fill),
             );
         }
         let (card_width, card_height) = self.card_size();
         let mut content = column![
-            container(tiles)
-                .padding(CARD_PADDING)
-                .width(card_width)
-                .height(card_height)
-                .clip(true)
-                .style(move |_| panel_style(p)),
+            container(
+                container(tiles)
+                    .padding(CARD_PADDING)
+                    .width(card_width)
+                    .height(card_height)
+                    .clip(true)
+                    .style(move |_| panel_style(p)),
+            )
+            .style(move |_| panel_shadow(p))
         ]
         .spacing(LIST_GAP)
         .align_x(Alignment::Center);
@@ -1843,12 +1856,15 @@ impl Flint {
                 self.results_view(layout, p, fade)
             };
             content = content.push(
-                container(list)
-                    .padding(LIST_PADDING)
-                    .width(self.config.width)
-                    .height(self.list_height())
-                    .clip(true)
-                    .style(move |_| panel_style(p)),
+                container(
+                    container(list)
+                        .padding(LIST_PADDING)
+                        .width(self.config.width)
+                        .height(self.list_height())
+                        .clip(true)
+                        .style(move |_| panel_style(p)),
+                )
+                .style(move |_| panel_shadow(p)),
             );
         }
 
@@ -1859,7 +1875,68 @@ impl Flint {
             .into()
     }
 
-    /// One tile. The focused one carries the text field, so typing fills it.
+    /// What the focused tile is filtered by, large, above the tiles.
+    fn query_line(&self, p: Palette) -> Element<'_, Message> {
+        let typed = match self.pane {
+            Pane::Subject => self.query.as_str(),
+            Pane::Action => self.action_query.as_str(),
+            Pane::Target => self.aim.as_ref().map_or("", |aim| aim.query.as_str()),
+        };
+        let placeholder = match self.pane {
+            Pane::Subject => match self.levels.last() {
+                Some(level) => std::borrow::Cow::Borrowed(level.title.as_str()),
+                None => self
+                    .mode
+                    .and_then(|index| self.providers.get(index))
+                    .and_then(|provider| provider.mode())
+                    .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
+                        mode.placeholder.unwrap_or(mode.label)
+                    }),
+            },
+            Pane::Action => std::borrow::Cow::Borrowed("Search actions"),
+            Pane::Target => std::borrow::Cow::Borrowed(
+                self.actions()
+                    .get(self.action_selected)
+                    .and_then(|action| action.target)
+                    .unwrap_or("Search"),
+            ),
+        };
+        let input = text_input(&placeholder, typed)
+            .id(INPUT_ID)
+            .on_input(Message::Query)
+            .size(QUERY_SIZE)
+            .padding(0)
+            .style(move |_, _| text_input::Style {
+                background: Background::Color(Color::TRANSPARENT),
+                border: Border::default(),
+                icon: p.text,
+                placeholder: p.tertiary(),
+                value: p.text,
+                selection: Color {
+                    a: 0.35,
+                    ..p.accent
+                },
+            });
+        container(
+            row![
+                svg(self.search_icon.clone())
+                    .width(20)
+                    .height(20)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.45)),
+                    }),
+                caret::watch(input, typed, &self.caret),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .height(QUERY_HEIGHT)
+        .padding(Padding::from([0, 6]))
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// One tile: lifted off the panel by a faint fill, tinted with the accent when focused.
     fn tile<'a>(
         &'a self,
         pane: Pane,
@@ -1867,72 +1944,20 @@ impl Flint {
         p: Palette,
     ) -> Element<'a, Message> {
         let focused = self.pane == pane;
-        let typed = match pane {
-            Pane::Subject => self.query.as_str(),
-            Pane::Action => self.action_query.as_str(),
-            Pane::Target => self.aim.as_ref().map_or("", |aim| aim.query.as_str()),
-        };
-        let line: Element<'_, Message> = if focused {
-            let placeholder = match pane {
-                Pane::Subject => match self.levels.last() {
-                    Some(level) => std::borrow::Cow::Borrowed(level.title.as_str()),
-                    None => self
-                        .mode
-                        .and_then(|index| self.providers.get(index))
-                        .and_then(|provider| provider.mode())
-                        .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
-                            mode.placeholder.unwrap_or(mode.label)
-                        }),
-                },
-                Pane::Action | Pane::Target => std::borrow::Cow::Borrowed(""),
-            };
-            let input = text_input(&placeholder, typed)
-                .id(INPUT_ID)
-                .on_input(Message::Query)
-                .size(13)
-                .padding(0)
-                .align_x(Alignment::Center)
-                .style(move |_, _| text_input::Style {
-                    background: Background::Color(Color::TRANSPARENT),
-                    border: Border::default(),
-                    icon: p.text,
-                    placeholder: p.dim(0.35),
-                    value: p.dim(0.7),
-                    selection: Color {
-                        a: 0.35,
-                        ..p.accent
-                    },
-                });
-            caret::watch(input, typed, &self.caret).into()
-        } else {
-            text(typed)
-                .size(13)
-                .color(p.dim(0.45))
-                .wrapping(Wrapping::None)
-                .into()
-        };
         mouse_area(
-            container(
-                column![
-                    container(body)
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill),
-                    container(line).center_x(Length::Fill).height(18).clip(true),
-                ]
-                .spacing(6),
-            )
-            // Narrower when the card cannot fit every tile at full width.
-            .width(Length::Fill)
-            .max_width(TILE_WIDTH)
-            .height(TILE_HEIGHT)
-            .padding(CARD_PADDING)
-            .style(move |_| container::Style {
-                background: focused.then_some(Background::Color(p.selected)),
-                border: border::rounded(TILE_RADIUS)
-                    .color(if focused { p.accent } else { p.border })
-                    .width(1),
-                ..Default::default()
-            }),
+            container(body)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                // Narrower when the card cannot fit every tile at full width.
+                .width(Length::Fill)
+                .max_width(TILE_WIDTH)
+                .height(TILE_HEIGHT)
+                .padding(CARD_PADDING)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if focused { p.selected } else { p.tile })),
+                    border: border::rounded(TILE_RADIUS),
+                    ..Default::default()
+                }),
         )
         .on_press(Message::Pane(pane))
         .into()
@@ -1972,10 +1997,10 @@ impl Flint {
                 .take(visible)
                 .map(|(i, action)| {
                     let selected = i == self.action_selected;
-                    let mut content = row![text(action.label).size(14).width(Length::Fill),]
+                    let mut content = row![text(action.label).size(15).width(Length::Fill),]
                         .align_y(Alignment::Center);
                     if let Some(shortcut) = action.shortcut {
-                        content = content.push(text(shortcut.label()).size(12).color(p.dim(0.4)));
+                        content = content.push(text(shortcut.label()).size(12).color(p.tertiary()));
                     }
                     mouse_area(
                         container(content)
@@ -2015,8 +2040,8 @@ impl Flint {
                     mouse_area(
                         container(
                             row![
-                                text(&choice.title).size(14).width(Length::Fill),
-                                text(&choice.detail).size(12).color(p.dim(0.4)),
+                                text(&choice.title).size(15).width(Length::Fill),
+                                text(&choice.detail).size(12).color(p.tertiary()),
                             ]
                             .align_y(Alignment::Center),
                         )
@@ -2220,17 +2245,19 @@ impl Flint {
 
         let title = rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
             .on_link_click(|never: std::convert::Infallible| match never {})
-            .size(14)
+            .size(15)
             .line_height(LineHeight::Absolute(20.0.into()))
             .wrapping(Wrapping::None);
         let detail = text(&row.detail)
             .size(13)
             .line_height(LineHeight::Absolute(20.0.into()))
-            .color(p.dim(0.45))
+            .color(p.secondary())
             .wrapping(Wrapping::None);
-        let kind = text(row.kind)
-            .size(12)
-            .color(p.dim(if selected { 0.8 } else { 0.4 }));
+        let kind = text(row.kind).size(12).color(if selected {
+            p.secondary()
+        } else {
+            p.tertiary()
+        });
 
         let mut content = row![
             icon,
@@ -2265,13 +2292,14 @@ impl Flint {
 
     fn hint<'a>(&self, key: &'a str, label: &'a str, p: Palette) -> Element<'a, Message> {
         row![
-            container(text(key).size(12).color(p.dim(0.45)))
-                .padding(Padding::from([0, 5]))
+            container(text(key).size(11).color(p.secondary()))
+                .padding(Padding::from([1, 6]))
                 .style(move |_| container::Style {
-                    border: border::rounded(4).color(p.dim(0.35)).width(1),
+                    background: Some(Background::Color(p.tile)),
+                    border: border::rounded(5),
                     ..Default::default()
                 }),
-            text(label).size(12).color(p.dim(0.55)),
+            text(label).size(11).color(p.tertiary()),
         ]
         .spacing(5)
         .align_y(Alignment::Center)
@@ -2435,16 +2463,41 @@ fn rounded_regions(x: f32, y: f32, width: f32, height: f32) -> Vec<BlurRegion> {
     regions
 }
 
+/// A panel: lit slightly from above, edged with a faint rim, and seated by a tight shadow
+/// under the wide one from [`panel_shadow`].
 fn panel_style(p: Palette) -> container::Style {
+    let top = Color {
+        a: p.panel.a,
+        ..mix(p.panel, Color::WHITE, 0.05)
+    };
     container::Style {
-        background: Some(Background::Color(p.panel)),
+        background: Some(Background::Gradient(
+            gradient::Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, top)
+                .add_stop(0.35, p.panel)
+                .into(),
+        )),
         border: border::rounded(PANEL_RADIUS).color(p.border).width(1),
         shadow: Shadow {
-            color: p.shadow,
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
+            color: p.shadow_near,
+            offset: Vector::new(0.0, 1.0),
+            blur_radius: 4.0,
         },
         text_color: Some(p.text),
+        ..Default::default()
+    }
+}
+
+/// The wide, soft shadow of a panel, drawn by a container around it since a container
+/// carries only one shadow.
+fn panel_shadow(p: Palette) -> container::Style {
+    container::Style {
+        border: border::rounded(PANEL_RADIUS),
+        shadow: Shadow {
+            color: p.shadow,
+            offset: Vector::new(0.0, 16.0),
+            blur_radius: 40.0,
+        },
         ..Default::default()
     }
 }
