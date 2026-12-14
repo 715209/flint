@@ -7,6 +7,8 @@ use iced::Color;
 pub struct Palette {
     pub panel: Color,
     pub border: Color,
+    /// Width of the border around a panel.
+    pub rim: f32,
     pub divider: Color,
     pub text: Color,
     pub selected: Color,
@@ -32,6 +34,7 @@ impl Palette {
             ThemeMode::Auto | ThemeMode::Dark => Self {
                 panel: Color::from_rgb8(0x1e, 0x1e, 0x21),
                 border: Color::WHITE,
+                rim: 1.0,
                 divider: Color::WHITE,
                 text: Color::from_rgb8(0xf2, 0xf2, 0xf4),
                 selected: Color::WHITE,
@@ -44,6 +47,9 @@ impl Palette {
             ThemeMode::Light => Self {
                 panel: Color::from_rgb8(0xf8, 0xf8, 0xfa),
                 border: Color::BLACK,
+                // A hairline around a rounded corner comes out stepped, and it shows on a
+                // light panel; the shadow outlines it instead.
+                rim: 0.0,
                 divider: Color::BLACK,
                 text: Color::from_rgb8(0x1b, 0x1b, 0x1d),
                 selected: Color::BLACK,

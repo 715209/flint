@@ -85,6 +85,7 @@ const OPEN_SETTLE: Duration = Duration::from_millis(150);
 /// How faint the subject tile's content starts when the result in it changes.
 const TILE_FADE_FROM: f32 = 0.3;
 const TILE_FADE: Duration = Duration::from_millis(90);
+const LIST_FADE: Duration = Duration::from_millis(80);
 const ROW_ICON: f32 = 30.0;
 const ACTION_ICON: f32 = 28.0;
 /// Time given to the compositor to take the launcher off screen before a capture.
@@ -350,6 +351,8 @@ struct Flint {
     slide: Option<(f32, Instant)>,
     /// The [`Row::id`] in the subject tile after the last message, and when it changed.
     subject_fade: (Option<String>, Instant),
+    /// Whether the list was open after the last message, and when it last opened.
+    list_fade: (bool, Instant),
 }
 
 impl Flint {
@@ -402,6 +405,7 @@ impl Flint {
             query_reveal_from: 0.0,
             slide: None,
             subject_fade: (None, now),
+            list_fade: (false, now),
             config,
         };
         let task = state.reindex();
@@ -830,6 +834,7 @@ impl Flint {
         self.refresh();
         // The opening animation covers what is there from the start.
         self.subject_fade = (self.subject_id(), self.now - TILE_FADE);
+        self.list_fade = (self.list_open, self.now - LIST_FADE);
 
         let (width, height) = self.surface_size();
         self.blur = self.blur_option();
@@ -1632,6 +1637,7 @@ impl Flint {
         self.config.animations
             && (self.now < self.shown_at + FADE_IN.max(OPEN_SETTLE)
                 || self.now < self.subject_fade.1 + TILE_FADE
+                || self.now < self.list_fade.1 + LIST_FADE
                 || self
                     .slide
                     .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE)
@@ -1652,8 +1658,13 @@ impl Flint {
         self.rows.get(self.selected).map(|row| row.id.clone())
     }
 
-    /// Starts the subject tile fading when the result in it changes.
+    /// Starts the subject tile fading when the result in it changes, and the list fading
+    /// in when it opens.
     fn sync_motion(&mut self) {
+        if self.list_open != self.list_fade.0 {
+            self.now = Instant::now();
+            self.list_fade = (self.list_open, self.now);
+        }
         let subject = self.subject_id();
         if subject != self.subject_fade.0 {
             self.now = Instant::now();
@@ -1968,6 +1979,8 @@ impl Flint {
         .align_x(Alignment::Center);
 
         if self.list_open {
+            let fade = fade * self.progress_since(self.list_fade.1, LIST_FADE);
+            let p = self.palette.faded(fade);
             let list: Element<'_, Message> = if self.pane == Pane::Target {
                 self.choice_list(&choices, p)
             } else if self.pane == Pane::Action {
@@ -2631,7 +2644,7 @@ fn panel_style(p: Palette) -> container::Style {
                 .add_stop(0.35, p.panel)
                 .into(),
         )),
-        border: border::rounded(PANEL_RADIUS).color(p.border).width(1),
+        border: border::rounded(PANEL_RADIUS).color(p.border).width(p.rim),
         shadow: Shadow {
             color: p.shadow_near,
             offset: Vector::new(0.0, 1.0),
