@@ -1,6 +1,6 @@
 //! Measures internet speed against Cloudflare's speed endpoints and reports it live.
 
-use std::io::{self, Read};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 use flint_extension::{Action, Effect, Extension, Handle, Item, Value, run};
 
 const ENDPOINT: &str = "https://speed.cloudflare.com";
-const PING_BYTES: u64 = 1_000;
-const PING_TRIES: usize = 3;
+const PING_TRIES: usize = 8;
 // Measure over a short time window: long enough for TCP ramp-up, short enough that
 // repeated runs stay under Cloudflare's per-IP volume cap.
 const DOWNLOAD_WINDOW: Duration = Duration::from_secs(5);
+/// Start of the download window left out of the rate: the connections are still being
+/// set up and speeding up then.
+const DOWNLOAD_WARMUP: Duration = Duration::from_millis(1500);
 const UPLOAD_WINDOW: Duration = Duration::from_secs(5);
 // Start small so slow uplinks finish a chunk inside the window, then double up to a cap
 // so fast links are not all round trips.
@@ -253,18 +255,56 @@ fn download_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> 
             }
         }));
     }
+    // Wait out the warm-up here, then count only what moves after it.
+    while start.elapsed() < DOWNLOAD_WARMUP
+        && !cancelled(stop)
+        && !joins.iter().all(|j| j.is_finished())
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let warm = (moved.load(Ordering::Relaxed), start.elapsed());
     for join in joins {
         let _ = join.join();
     }
-    let moved = moved.load(Ordering::Relaxed);
-    if moved == 0 {
+    let total = (moved.load(Ordering::Relaxed), start.elapsed());
+    if total.0 == 0 {
         match first_error.lock().unwrap().take() {
             Some(error) => Err(error),
-            None => Ok((0, start.elapsed())),
+            None => Ok(total),
         }
     } else {
-        Ok((moved, start.elapsed()))
+        Ok(after_warmup(warm, total))
     }
+}
+
+/// The bytes and time after the warm-up, or the whole transfer when it ended too soon
+/// after the warm-up to give a rate.
+fn after_warmup(warm: (u64, Duration), total: (u64, Duration)) -> (u64, Duration) {
+    let rest = total.1.saturating_sub(warm.1);
+    if rest < Duration::from_secs(1) || total.0 <= warm.0 {
+        total
+    } else {
+        (total.0 - warm.0, rest)
+    }
+}
+
+/// The time the server reports having spent on a request, from its Server-Timing headers.
+fn server_time(response: &ureq::http::Response<ureq::Body>) -> Duration {
+    let millis: f64 = response
+        .headers()
+        .get_all("server-timing")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(server_millis)
+        .sum();
+    Duration::from_secs_f64(millis / 1000.0)
+}
+
+fn server_millis(header: &str) -> f64 {
+    header
+        .split([',', ';'])
+        .filter_map(|part| part.trim().strip_prefix("dur=")?.parse::<f64>().ok())
+        .sum()
 }
 
 /// Uploads chunks on a few connections at once until the window ends or the measurement
@@ -337,6 +377,8 @@ fn upload_transfer(stop: &Arc<AtomicBool>) -> Result<(u64, Duration), String> {
     }
 }
 
+/// The round trip to the server: the time to an empty response on a connection that is
+/// already open, less the time the server says it spent on it.
 fn measure_ping(stop: &AtomicBool) -> Result<Duration, String> {
     let mut best: Option<Duration> = None;
     let mut last_error = String::new();
@@ -345,19 +387,10 @@ fn measure_ping(stop: &AtomicBool) -> Result<Duration, String> {
             break;
         }
         let start = Instant::now();
-        match PINGS
-            .get(format!("{ENDPOINT}/__down?bytes={PING_BYTES}"))
-            .call()
-        {
-            Ok(mut response) => {
-                let mut sink = Vec::new();
-                let mut reader = response.body_mut().as_reader();
-                if let Err(error) = io::copy(&mut reader, &mut sink) {
-                    last_error = error.to_string();
-                } else {
-                    let elapsed = start.elapsed();
-                    best = Some(best.map_or(elapsed, |b| b.min(elapsed)));
-                }
+        match PINGS.get(format!("{ENDPOINT}/__down?bytes=0")).call() {
+            Ok(response) => {
+                let elapsed = start.elapsed().saturating_sub(server_time(&response));
+                best = Some(best.map_or(elapsed, |b| b.min(elapsed)));
             }
             Err(error) => last_error = transfer_error(error),
         }
@@ -572,6 +605,25 @@ mod tests {
         assert_eq!(test.query("test", false).len(), 0);
         assert_eq!(test.query("fast", false).len(), 0);
         assert_eq!(test.query("anything", true).len(), 1);
+    }
+
+    #[test]
+    fn reads_the_servers_own_time() {
+        assert_eq!(
+            server_millis("cfSpeedEdge;dur=4, cfSpeedWorker;dur=21.5"),
+            25.5
+        );
+        assert_eq!(server_millis("cfL4;desc=\"?proto=TCP&rtt=6448\""), 0.0);
+    }
+
+    #[test]
+    fn leaves_the_warm_up_out_of_the_rate() {
+        let s = Duration::from_secs;
+        assert_eq!(after_warmup((100, s(1)), (900, s(5))), (800, s(4)));
+        assert_eq!(
+            after_warmup((100, s(1)), (150, Duration::from_millis(1200))),
+            (150, Duration::from_millis(1200))
+        );
     }
 
     #[test]
