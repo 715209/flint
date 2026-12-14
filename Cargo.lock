@@ -1230,6 +1230,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-ext-speedtest"
+version = "0.1.0"
+dependencies = [
+ "flint-extension",
+ "rustls",
+ "ureq",
+]
+
+[[package]]
 name = "flint-ext-translate"
 version = "0.1.0"
 dependencies = [
