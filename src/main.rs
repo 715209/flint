@@ -1,3 +1,4 @@
+mod appearance;
 mod apps;
 mod capture;
 mod caret;

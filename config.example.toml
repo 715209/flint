@@ -4,8 +4,9 @@
 # re-read each time the launcher is shown, so changes apply without a restart.
 # Unknown keys are rejected: on any error flint logs it and uses the defaults.
 
-# Color scheme: "dark" or "light".
-theme = "dark"
+# Color scheme: "auto", "dark" or "light". "auto" follows the desktop's dark/light
+# preference (the settings portal's color-scheme) and is dark when there is none.
+theme = "auto"
 
 # Accent color as "#rrggbb".
 accent = "#7fc8ff"

@@ -32,7 +32,7 @@ Add the flake as an input and import the module:
     enable = true;
     # Written to ~/.config/flint/config.toml; see config.example.toml.
     settings = {
-      theme = "dark";
+      theme = "auto";
       accent = "#7fc8ff";
       terminal = "alacritty -e";
     };

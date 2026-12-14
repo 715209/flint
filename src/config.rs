@@ -7,7 +7,9 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
+    /// Whatever the desktop prefers, dark when it does not say.
     #[default]
+    Auto,
     Dark,
     Light,
 }
@@ -89,7 +91,7 @@ impl Default for ClipboardConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::Auto,
             accent: "#7fc8ff".into(),
             width: 640.0,
             max_results: 8,

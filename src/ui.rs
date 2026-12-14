@@ -8,6 +8,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ::image::AnimationDecoder;
+use iced::advanced::widget::{Operation, Tree, Widget};
+use iced::advanced::{self, Renderer as _};
 use iced::futures::StreamExt;
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::widget::text::{LineHeight, Wrapping};
@@ -16,8 +18,8 @@ use iced::widget::{
     text_input,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription,
-    Task, Vector, border, font, keyboard, window,
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Radians, Shadow,
+    Subscription, Task, Vector, border, font, gradient, keyboard, window,
 };
 use iced_exwlshell::reexport::{
     Anchor, BlurOption, BlurRegion, KeyboardInteractivity, Layer, LayerSize, Margin,
@@ -47,11 +49,17 @@ use crate::usage::Usage;
 
 const INPUT_ID: &str = "query";
 const TILE_WIDTH: f32 = 176.0;
-const TILE_HEIGHT: f32 = 150.0;
+const TILE_HEIGHT: f32 = 136.0;
 const TILE_GAP: f32 = 10.0;
 const TILE_ICON: f32 = 48.0;
 const CARD_PADDING: f32 = 12.0;
 const HINTS_HEIGHT: f32 = 28.0;
+/// The line above the tiles that shows what is typed.
+const QUERY_HEIGHT: f32 = 36.0;
+const QUERY_GAP: f32 = 8.0;
+const QUERY_FOCUS_SHIM: f32 = 1.0;
+const QUERY_SLIDE: Duration = Duration::from_millis(120);
+const QUERY_SIZE: f32 = 22.0;
 /// Space between the tiles and the list below them.
 const LIST_GAP: f32 = 12.0;
 const PANEL_RADIUS: f32 = 22.0;
@@ -62,7 +70,7 @@ const ROW_RADIUS: f32 = PANEL_RADIUS - LIST_PADDING;
 /// Height of the "No results" line that stands in for an empty list.
 const EMPTY_HEIGHT: f32 = 42.0;
 /// Transparent space around the panel that the shadow is drawn into.
-const SHADOW_MARGIN: f32 = 32.0;
+const SHADOW_MARGIN: f32 = 48.0;
 /// Distance from the top of the screen to the panel.
 const TOP_OFFSET: i32 = 180;
 const FADE_IN: Duration = Duration::from_millis(90);
@@ -71,6 +79,15 @@ const FADE_HEAD_START: Duration = Duration::from_millis(25);
 /// Distance the panel rises while fading in.
 const FADE_RISE: f32 = 6.0;
 const SELECTION_SLIDE: Duration = Duration::from_millis(70);
+/// How small the panels start when the launcher opens, and how long they take to settle.
+const OPEN_SCALE: f32 = 0.96;
+const OPEN_SETTLE: Duration = Duration::from_millis(150);
+/// How faint the subject tile's content starts when the result in it changes.
+const TILE_FADE_FROM: f32 = 0.3;
+const TILE_FADE: Duration = Duration::from_millis(90);
+const LIST_FADE: Duration = Duration::from_millis(80);
+const ROW_ICON: f32 = 30.0;
+const ACTION_ICON: f32 = 28.0;
 /// Time given to the compositor to take the launcher off screen before a capture.
 const HIDE_SETTLE: Duration = Duration::from_millis(80);
 const MAX_PREVIEW_FRAMES: usize = 150;
@@ -78,6 +95,10 @@ const MAX_PREVIEW_FRAMES: usize = 150;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 
 const INTER: Font = Font::with_name("Inter");
+const INTER_MEDIUM: Font = Font {
+    weight: font::Weight::Medium,
+    ..INTER
+};
 const INTER_SEMIBOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..INTER
@@ -95,6 +116,7 @@ pub fn run() -> Result<(), iced_exwlshell::Error> {
         ..Default::default()
     })
     .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
+    .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
     .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
     .default_font(INTER)
     .antialiasing(true)
@@ -282,6 +304,7 @@ struct Flint {
     usage: Usage,
     compositor: Option<Arc<dyn Compositor>>,
     search_icon: svg::Handle,
+    glyphs: Glyphs,
     _notify: Notify,
     dmenu: Dmenu,
     providers: Vec<Box<dyn Provider>>,
@@ -322,17 +345,25 @@ struct Flint {
 
     now: Instant,
     shown_at: Instant,
+    query_reveal: (bool, Instant),
+    query_reveal_from: f32,
     /// Where the selection highlight slides from: its y offset and start time.
     slide: Option<(f32, Instant)>,
+    /// The [`Row::id`] in the subject tile after the last message, and when it changed.
+    subject_fade: (Option<String>, Instant),
+    /// Whether the list was open after the last message, and when it last opened.
+    list_fade: (bool, Instant),
 }
 
 impl Flint {
     fn boot() -> (Self, Task<Message>) {
         let config = Config::load();
+        crate::appearance::watch();
         let notify = Notify::new();
         let preview_notify = PreviewNotify::new();
         let dmenu = Dmenu::default();
         let providers = providers::all(notify.clone(), dmenu.clone());
+        let now = Instant::now();
         let state = Self {
             palette: Palette::new(&config),
             index: Arc::default(),
@@ -342,6 +373,7 @@ impl Flint {
             search_icon: svg::Handle::from_memory(
                 include_bytes!("../assets/icons/search.svg").as_slice(),
             ),
+            glyphs: Glyphs::new(),
             _notify: notify,
             dmenu,
             providers,
@@ -367,9 +399,13 @@ impl Flint {
             rows: Vec::new(),
             selected: 0,
             scroll: 0,
-            now: Instant::now(),
-            shown_at: Instant::now(),
+            now,
+            shown_at: now,
+            query_reveal: (false, now),
+            query_reveal_from: 0.0,
             slide: None,
+            subject_fade: (None, now),
+            list_fade: (false, now),
             config,
         };
         let task = state.reindex();
@@ -435,6 +471,8 @@ impl Flint {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
+        self.sync_query_reveal();
+        self.sync_motion();
         let Some(id) = self.window else {
             return task;
         };
@@ -789,10 +827,14 @@ impl Flint {
         self.slide = None;
         self.now = Instant::now();
         self.shown_at = self.now - FADE_HEAD_START;
+        self.snap_query_reveal();
         for provider in &mut self.providers {
             provider.shown();
         }
         self.refresh();
+        // The opening animation covers what is there from the start.
+        self.subject_fade = (self.subject_id(), self.now - TILE_FADE);
+        self.list_fade = (self.list_open, self.now - LIST_FADE);
 
         let (width, height) = self.surface_size();
         self.blur = self.blur_option();
@@ -1593,10 +1635,88 @@ impl Flint {
 
     fn animating(&self) -> bool {
         self.config.animations
-            && (self.now < self.shown_at + FADE_IN
+            && (self.now < self.shown_at + FADE_IN.max(OPEN_SETTLE)
+                || self.now < self.subject_fade.1 + TILE_FADE
+                || self.now < self.list_fade.1 + LIST_FADE
                 || self
                     .slide
-                    .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE))
+                    .is_some_and(|(_, start)| self.now < start + SELECTION_SLIDE)
+                || self.query_progress() != (if self.query_reveal.0 { 1.0 } else { 0.0 }))
+    }
+
+    fn query_visible(&self) -> bool {
+        query_is_visible(
+            &self.query,
+            &self.action_query,
+            self.aim.as_ref().map(|aim| aim.query.as_str()),
+            self.mode.is_some(),
+            !self.levels.is_empty(),
+        )
+    }
+
+    fn subject_id(&self) -> Option<String> {
+        self.rows.get(self.selected).map(|row| row.id.clone())
+    }
+
+    /// Starts the subject tile fading when the result in it changes, and the list fading
+    /// in when it opens.
+    fn sync_motion(&mut self) {
+        if self.list_open != self.list_fade.0 {
+            self.now = Instant::now();
+            self.list_fade = (self.list_open, self.now);
+        }
+        let subject = self.subject_id();
+        if subject != self.subject_fade.0 {
+            self.now = Instant::now();
+            self.subject_fade = (subject, self.now);
+        }
+    }
+
+    fn progress_since(&self, start: Instant, duration: Duration) -> f32 {
+        if !self.config.animations {
+            return 1.0;
+        }
+        ease_out(self.now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32())
+    }
+
+    fn open_scale(&self) -> f32 {
+        OPEN_SCALE + (1.0 - OPEN_SCALE) * self.progress_since(self.shown_at, OPEN_SETTLE)
+    }
+
+    fn subject_alpha(&self) -> f32 {
+        TILE_FADE_FROM
+            + (1.0 - TILE_FADE_FROM) * self.progress_since(self.subject_fade.1, TILE_FADE)
+    }
+
+    fn sync_query_reveal(&mut self) {
+        let visible = self.query_visible();
+        if visible == self.query_reveal.0 {
+            return;
+        }
+        self.now = Instant::now();
+        let from = self.query_progress();
+        self.query_reveal = (visible, self.now);
+        self.query_reveal_from = from;
+    }
+
+    fn snap_query_reveal(&mut self) {
+        let visible = self.query_visible();
+        self.query_reveal = (visible, self.now);
+        self.query_reveal_from = if visible { 1.0 } else { 0.0 };
+    }
+
+    fn query_progress(&self) -> f32 {
+        query_progress_value(
+            self.query_reveal.0,
+            self.query_reveal_from,
+            self.query_reveal.1,
+            self.now,
+            self.config.animations,
+        )
+    }
+
+    fn query_slot_height(&self) -> f32 {
+        (QUERY_HEIGHT + QUERY_GAP) * self.query_progress()
     }
 
     /// Progress of the fade-in, 0 to 1.
@@ -1625,7 +1745,7 @@ impl Flint {
     /// compositor resize; the panel inside it shrinks to its content.
     fn surface_size(&self) -> (u32, u32) {
         let rows = self.config.max_results.max(1) as f32;
-        let card = TILE_HEIGHT + 2.0 * CARD_PADDING + HINTS_HEIGHT + 2.0;
+        let card = QUERY_HEIGHT + QUERY_GAP + TILE_HEIGHT + 2.0 * CARD_PADDING + HINTS_HEIGHT + 2.0;
         let list = 2.0 * LIST_PADDING + rows * ROW_HEIGHT + 2.0;
         (
             (self.config.width + 2.0 * SHADOW_MARGIN) as u32,
@@ -1649,7 +1769,7 @@ impl Flint {
             // Never wider than the surface leaves room for.
             (tiles * TILE_WIDTH + (tiles - 1.0) * TILE_GAP + 2.0 * CARD_PADDING)
                 .min(self.config.width),
-            TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
+            self.query_slot_height() + TILE_HEIGHT + hints + 2.0 * CARD_PADDING,
         )
     }
 
@@ -1716,14 +1836,21 @@ impl Flint {
         let actions = self.actions();
         let action = actions.get(self.action_selected).copied();
 
+        let subject_alpha = self.subject_alpha();
         let subject: Element<'_, Message> = match selected {
             Some(row) => column![
-                self.tile_icon(row, p, fade),
+                self.tile_icon(row, p, fade * subject_alpha),
                 container(
-                    rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
-                        .on_link_click(|never: std::convert::Infallible| match never {})
-                        .size(14)
-                        .wrapping(Wrapping::None),
+                    rich_text(title_spans(
+                        &row.title,
+                        &row.highlight,
+                        with_opacity(p.accent_text, subject_alpha),
+                    ))
+                    .on_link_click(|never: std::convert::Infallible| match never {})
+                    .size(15)
+                    .font(INTER_MEDIUM)
+                    .color(with_opacity(p.text, subject_alpha))
+                    .wrapping(Wrapping::None),
                 )
                 .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
                 .clip(true),
@@ -1731,7 +1858,7 @@ impl Flint {
                 container(
                     text(&row.detail)
                         .size(12)
-                        .color(p.dim(0.45))
+                        .color(with_opacity(p.secondary(), subject_alpha))
                         .wrapping(Wrapping::None),
                 )
                 .max_width(TILE_WIDTH - 2.0 * CARD_PADDING)
@@ -1751,11 +1878,19 @@ impl Flint {
             None => text("No results").size(14).color(p.dim(0.45)).into(),
         };
         let verb: Element<'_, Message> = match (selected, action) {
-            (Some(_), Some(action)) => text(action.label)
-                .size(16)
-                .font(INTER_SEMIBOLD)
-                .center()
-                .into(),
+            (Some(_), Some(action)) => column![
+                svg(self.glyphs.action(action.label))
+                    .width(ACTION_ICON)
+                    .height(ACTION_ICON)
+                    .opacity(fade)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.6)),
+                    }),
+                text(action.label).size(17).font(INTER_SEMIBOLD).center(),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center)
+            .into(),
             (Some(_), None) => text("No actions").size(14).color(p.dim(0.45)).into(),
             (None, _) => Space::new().into(),
         };
@@ -1790,7 +1925,13 @@ impl Flint {
             };
             tile_row = tile_row.push(self.tile(Pane::Target, target, p));
         }
-        let mut tiles = column![tile_row];
+        let query_progress = self.query_progress();
+        let query_slot = Element::new(ClippedSlot {
+            content: self.query_line(self.palette, fade * query_progress),
+            height: self.query_slot_height() + QUERY_FOCUS_SHIM,
+            offset_y: -QUERY_HEIGHT * (1.0 - query_progress),
+        });
+        let mut tiles = column![query_slot, tile_row].spacing(iced::Pixels(-QUERY_FOCUS_SHIM));
         if self.config.key_hints {
             let mut hints = row![].spacing(16).align_y(Alignment::Center);
             if self.pane == Pane::Subject {
@@ -1817,24 +1958,29 @@ impl Flint {
             }
             tiles = tiles.push(
                 container(hints)
-                    .height(HINTS_HEIGHT)
+                    .height(HINTS_HEIGHT + QUERY_FOCUS_SHIM)
                     .align_y(Alignment::End)
                     .center_x(Length::Fill),
             );
         }
         let (card_width, card_height) = self.card_size();
         let mut content = column![
-            container(tiles)
-                .padding(CARD_PADDING)
-                .width(card_width)
-                .height(card_height)
-                .clip(true)
-                .style(move |_| panel_style(p)),
+            container(
+                container(tiles)
+                    .padding(CARD_PADDING)
+                    .width(card_width)
+                    .height(card_height)
+                    .clip(true)
+                    .style(move |_| panel_style(p)),
+            )
+            .style(move |_| panel_shadow(p))
         ]
         .spacing(LIST_GAP)
         .align_x(Alignment::Center);
 
         if self.list_open {
+            let fade = fade * self.progress_since(self.list_fade.1, LIST_FADE);
+            let p = self.palette.faded(fade);
             let list: Element<'_, Message> = if self.pane == Pane::Target {
                 self.choice_list(&choices, p)
             } else if self.pane == Pane::Action {
@@ -1843,23 +1989,91 @@ impl Flint {
                 self.results_view(layout, p, fade)
             };
             content = content.push(
-                container(list)
-                    .padding(LIST_PADDING)
-                    .width(self.config.width)
-                    .height(self.list_height())
-                    .clip(true)
-                    .style(move |_| panel_style(p)),
+                container(
+                    container(list)
+                        .padding(LIST_PADDING)
+                        .width(self.config.width)
+                        .height(self.list_height())
+                        .clip(true)
+                        .style(move |_| panel_style(p)),
+                )
+                .style(move |_| panel_shadow(p)),
             );
         }
 
-        container(content)
-            .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
-            .center_x(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        Element::new(Scaled {
+            content: container(content)
+                .padding(Padding::new(SHADOW_MARGIN).top(SHADOW_MARGIN + FADE_RISE * (1.0 - fade)))
+                .center_x(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            scale: self.open_scale(),
+        })
     }
 
-    /// One tile. The focused one carries the text field, so typing fills it.
+    /// What the focused tile is filtered by, large, above the tiles.
+    fn query_line(&self, p: Palette, alpha: f32) -> Element<'_, Message> {
+        let typed = match self.pane {
+            Pane::Subject => self.query.as_str(),
+            Pane::Action => self.action_query.as_str(),
+            Pane::Target => self.aim.as_ref().map_or("", |aim| aim.query.as_str()),
+        };
+        let placeholder = match self.pane {
+            Pane::Subject => match self.levels.last() {
+                Some(level) => std::borrow::Cow::Borrowed(level.title.as_str()),
+                None => self
+                    .mode
+                    .and_then(|index| self.providers.get(index))
+                    .and_then(|provider| provider.mode())
+                    .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
+                        mode.placeholder.unwrap_or(mode.label)
+                    }),
+            },
+            Pane::Action => std::borrow::Cow::Borrowed("Search actions"),
+            Pane::Target => std::borrow::Cow::Borrowed(
+                self.actions()
+                    .get(self.action_selected)
+                    .and_then(|action| action.target)
+                    .unwrap_or("Search"),
+            ),
+        };
+        let input = text_input(&placeholder, typed)
+            .id(INPUT_ID)
+            .on_input(Message::Query)
+            .size(QUERY_SIZE)
+            .padding(0)
+            .style(move |_, _| text_input::Style {
+                background: Background::Color(Color::TRANSPARENT),
+                border: Border::default(),
+                icon: with_opacity(p.text, alpha),
+                placeholder: with_opacity(p.tertiary(), alpha),
+                value: with_opacity(p.text, alpha),
+                selection: Color {
+                    a: 0.35 * alpha,
+                    ..p.accent
+                },
+            });
+        container(
+            row![
+                // A click on the glyph would otherwise take focus from the field.
+                mouse_area(svg(self.search_icon.clone()).width(20).height(20).style(
+                    move |_, _| svg::Style {
+                        color: Some(with_opacity(mix(p.panel, p.text, 0.45), alpha)),
+                    }
+                ),)
+                .on_press(Message::Pane(self.pane)),
+                caret::watch(input, typed, &self.caret),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .height(QUERY_HEIGHT)
+        .padding(Padding::from([0, 6]))
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// One tile: lifted off the panel by a faint fill, tinted with the accent when focused.
     fn tile<'a>(
         &'a self,
         pane: Pane,
@@ -1867,72 +2081,20 @@ impl Flint {
         p: Palette,
     ) -> Element<'a, Message> {
         let focused = self.pane == pane;
-        let typed = match pane {
-            Pane::Subject => self.query.as_str(),
-            Pane::Action => self.action_query.as_str(),
-            Pane::Target => self.aim.as_ref().map_or("", |aim| aim.query.as_str()),
-        };
-        let line: Element<'_, Message> = if focused {
-            let placeholder = match pane {
-                Pane::Subject => match self.levels.last() {
-                    Some(level) => std::borrow::Cow::Borrowed(level.title.as_str()),
-                    None => self
-                        .mode
-                        .and_then(|index| self.providers.get(index))
-                        .and_then(|provider| provider.mode())
-                        .map_or(std::borrow::Cow::Borrowed("Search"), |mode| {
-                            mode.placeholder.unwrap_or(mode.label)
-                        }),
-                },
-                Pane::Action | Pane::Target => std::borrow::Cow::Borrowed(""),
-            };
-            let input = text_input(&placeholder, typed)
-                .id(INPUT_ID)
-                .on_input(Message::Query)
-                .size(13)
-                .padding(0)
-                .align_x(Alignment::Center)
-                .style(move |_, _| text_input::Style {
-                    background: Background::Color(Color::TRANSPARENT),
-                    border: Border::default(),
-                    icon: p.text,
-                    placeholder: p.dim(0.35),
-                    value: p.dim(0.7),
-                    selection: Color {
-                        a: 0.35,
-                        ..p.accent
-                    },
-                });
-            caret::watch(input, typed, &self.caret).into()
-        } else {
-            text(typed)
-                .size(13)
-                .color(p.dim(0.45))
-                .wrapping(Wrapping::None)
-                .into()
-        };
         mouse_area(
-            container(
-                column![
-                    container(body)
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill),
-                    container(line).center_x(Length::Fill).height(18).clip(true),
-                ]
-                .spacing(6),
-            )
-            // Narrower when the card cannot fit every tile at full width.
-            .width(Length::Fill)
-            .max_width(TILE_WIDTH)
-            .height(TILE_HEIGHT)
-            .padding(CARD_PADDING)
-            .style(move |_| container::Style {
-                background: focused.then_some(Background::Color(p.selected)),
-                border: border::rounded(TILE_RADIUS)
-                    .color(if focused { p.accent } else { p.border })
-                    .width(1),
-                ..Default::default()
-            }),
+            container(body)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                // Narrower when the card cannot fit every tile at full width.
+                .width(Length::Fill)
+                .max_width(TILE_WIDTH)
+                .height(TILE_HEIGHT)
+                .padding(CARD_PADDING)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if focused { p.selected } else { p.tile })),
+                    border: border::rounded(TILE_RADIUS),
+                    ..Default::default()
+                }),
         )
         .on_press(Message::Pane(pane))
         .into()
@@ -1953,7 +2115,20 @@ impl Flint {
                     color: Some(mix(p.panel, p.text, 0.6)),
                 })
                 .into(),
-            Icon::None => Space::new().width(TILE_ICON).height(TILE_ICON).into(),
+            Icon::None if self.dmenu.is_pending() => {
+                Space::new().width(TILE_ICON).height(TILE_ICON).into()
+            }
+            Icon::None => container(
+                svg(self.glyphs.generic.clone())
+                    .width(TILE_ICON * 0.75)
+                    .height(TILE_ICON * 0.75)
+                    .opacity(fade)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.45)),
+                    }),
+            )
+            .center(TILE_ICON)
+            .into(),
         }
     }
 
@@ -1972,10 +2147,10 @@ impl Flint {
                 .take(visible)
                 .map(|(i, action)| {
                     let selected = i == self.action_selected;
-                    let mut content = row![text(action.label).size(14).width(Length::Fill),]
+                    let mut content = row![text(action.label).size(15).width(Length::Fill),]
                         .align_y(Alignment::Center);
                     if let Some(shortcut) = action.shortcut {
-                        content = content.push(text(shortcut.label()).size(12).color(p.dim(0.4)));
+                        content = content.push(text(shortcut.label()).size(12).color(p.tertiary()));
                     }
                     mouse_area(
                         container(content)
@@ -2015,8 +2190,8 @@ impl Flint {
                     mouse_area(
                         container(
                             row![
-                                text(&choice.title).size(14).width(Length::Fill),
-                                text(&choice.detail).size(12).color(p.dim(0.4)),
+                                text(&choice.title).size(15).width(Length::Fill),
+                                text(&choice.detail).size(12).color(p.tertiary()),
                             ]
                             .align_y(Alignment::Center),
                         )
@@ -2200,37 +2375,56 @@ impl Flint {
 
         let icon: Element<'_, Message> = match &row.icon {
             Icon::Image(handle) => image(handle.clone())
-                .width(26)
-                .height(26)
+                .width(ROW_ICON)
+                .height(ROW_ICON)
                 .opacity(fade)
                 .into(),
             Icon::Symbol(handle) => container(
                 svg(handle.clone())
-                    .width(20)
-                    .height(20)
+                    .width(22)
+                    .height(22)
                     .opacity(fade)
                     .style(move |_, _| svg::Style {
                         color: Some(mix(p.panel, p.text, 0.6)),
                     }),
             )
-            .center(26)
+            .center(ROW_ICON)
             .into(),
-            Icon::None => Space::new().width(26).height(26).into(),
+            Icon::None if self.dmenu.is_pending() => {
+                Space::new().width(ROW_ICON).height(ROW_ICON).into()
+            }
+            Icon::None => container(
+                svg(self.glyphs.generic.clone())
+                    .width(22)
+                    .height(22)
+                    .opacity(fade)
+                    .style(move |_, _| svg::Style {
+                        color: Some(mix(p.panel, p.text, 0.4)),
+                    }),
+            )
+            .center(ROW_ICON)
+            .into(),
         };
 
         let title = rich_text(title_spans(&row.title, &row.highlight, p.accent_text))
             .on_link_click(|never: std::convert::Infallible| match never {})
-            .size(14)
+            .size(15)
             .line_height(LineHeight::Absolute(20.0.into()))
             .wrapping(Wrapping::None);
         let detail = text(&row.detail)
             .size(13)
             .line_height(LineHeight::Absolute(20.0.into()))
-            .color(p.dim(0.45))
+            .color(p.secondary())
             .wrapping(Wrapping::None);
-        let kind = text(row.kind)
+        // A run of rows of one kind is labelled once, on its first visible row.
+        let repeats = i > self.scroll && self.rows[i - 1].kind == row.kind;
+        let kind = text(if repeats { "" } else { row.kind })
             .size(12)
-            .color(p.dim(if selected { 0.8 } else { 0.4 }));
+            .color(if selected {
+                p.secondary()
+            } else {
+                p.tertiary()
+            });
 
         let mut content = row![
             icon,
@@ -2265,13 +2459,14 @@ impl Flint {
 
     fn hint<'a>(&self, key: &'a str, label: &'a str, p: Palette) -> Element<'a, Message> {
         row![
-            container(text(key).size(12).color(p.dim(0.45)))
-                .padding(Padding::from([0, 5]))
+            container(text(key).size(11).color(p.secondary()))
+                .padding(Padding::from([1, 6]))
                 .style(move |_| container::Style {
-                    border: border::rounded(4).color(p.dim(0.35)).width(1),
+                    background: Some(Background::Color(p.tile)),
+                    border: border::rounded(5),
                     ..Default::default()
                 }),
-            text(label).size(12).color(p.dim(0.55)),
+            text(label).size(11).color(p.tertiary()),
         ]
         .spacing(5)
         .align_y(Alignment::Center)
@@ -2435,16 +2630,41 @@ fn rounded_regions(x: f32, y: f32, width: f32, height: f32) -> Vec<BlurRegion> {
     regions
 }
 
+/// A panel: lit slightly from above, edged with a faint rim, and seated by a tight shadow
+/// under the wide one from [`panel_shadow`].
 fn panel_style(p: Palette) -> container::Style {
+    let top = Color {
+        a: p.panel.a,
+        ..mix(p.panel, Color::WHITE, 0.05)
+    };
     container::Style {
-        background: Some(Background::Color(p.panel)),
-        border: border::rounded(PANEL_RADIUS).color(p.border).width(1),
+        background: Some(Background::Gradient(
+            gradient::Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, top)
+                .add_stop(0.35, p.panel)
+                .into(),
+        )),
+        border: border::rounded(PANEL_RADIUS).color(p.border).width(p.rim),
         shadow: Shadow {
-            color: p.shadow,
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
+            color: p.shadow_near,
+            offset: Vector::new(0.0, 1.0),
+            blur_radius: 4.0,
         },
         text_color: Some(p.text),
+        ..Default::default()
+    }
+}
+
+/// The wide, soft shadow of a panel, drawn by a container around it since a container
+/// carries only one shadow.
+fn panel_shadow(p: Palette) -> container::Style {
+    container::Style {
+        border: border::rounded(PANEL_RADIUS),
+        shadow: Shadow {
+            color: p.shadow,
+            offset: Vector::new(0.0, 16.0),
+            blur_radius: 40.0,
+        },
         ..Default::default()
     }
 }
@@ -2459,6 +2679,372 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 
 fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+fn with_opacity(mut color: Color, opacity: f32) -> Color {
+    color.a *= opacity;
+    color
+}
+
+struct ClippedSlot<'a, Message> {
+    content: Element<'a, Message>,
+    height: f32,
+    offset_y: f32,
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for ClippedSlot<'a, Message> {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fixed(self.height))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(self.content.as_widget())]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &advanced::layout::Limits,
+    ) -> advanced::layout::Node {
+        let child =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &limits.loose());
+        let child = child.move_to((0.0, self.offset_y));
+        let size = limits.resolve(Length::Fill, Length::Fixed(self.height), child.size());
+
+        advanced::layout::Node::with_children(size, vec![child])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn advanced::Clipboard,
+        shell: &mut advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        let cursor = if cursor.is_over(layout.bounds()) {
+            cursor
+        } else {
+            advanced::mouse::Cursor::Unavailable
+        };
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout.children().next().unwrap(),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> advanced::mouse::Interaction {
+        if !cursor.is_over(layout.bounds()) {
+            return advanced::mouse::Interaction::None;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout.children().next().unwrap(),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &advanced::renderer::Style,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let Some(viewport) = bounds.intersection(viewport) else {
+            return;
+        };
+
+        renderer.with_layer(viewport, |renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout.children().next().unwrap(),
+                cursor,
+                &viewport,
+            );
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+/// Draws its content scaled about the middle of its top edge; everything else passes
+/// straight through.
+struct Scaled<'a, Message> {
+    content: Element<'a, Message>,
+    scale: f32,
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for Scaled<'a, Message> {
+    fn tag(&self) -> advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &advanced::layout::Limits,
+    ) -> advanced::layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn advanced::Clipboard,
+        shell: &mut advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> advanced::mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &advanced::renderer::Style,
+        layout: advanced::Layout<'_>,
+        cursor: advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        if self.scale >= 1.0 {
+            return self
+                .content
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+        let bounds = layout.bounds();
+        let anchor = Vector::new(bounds.center_x(), bounds.y + SHADOW_MARGIN);
+        let transformation = iced::Transformation::translate(anchor.x, anchor.y)
+            * iced::Transformation::scale(self.scale)
+            * iced::Transformation::translate(-anchor.x, -anchor.y);
+        renderer.with_layer(*viewport, |renderer| {
+            renderer.with_transformation(transformation, |renderer| {
+                self.content
+                    .as_widget()
+                    .draw(tree, renderer, theme, style, layout, cursor, viewport);
+            });
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+/// The glyphs flint draws itself: one per kind of action, and one for a result that has
+/// no icon.
+struct Glyphs {
+    generic: svg::Handle,
+    actions: [svg::Handle; 10],
+}
+
+impl Glyphs {
+    fn new() -> Self {
+        let load = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
+        Self {
+            generic: load(include_bytes!("../assets/icons/generic.svg")),
+            actions: [
+                load(include_bytes!("../assets/icons/action-run.svg")),
+                load(include_bytes!("../assets/icons/action-open.svg")),
+                load(include_bytes!("../assets/icons/action-copy.svg")),
+                load(include_bytes!("../assets/icons/action-paste.svg")),
+                load(include_bytes!("../assets/icons/action-remove.svg")),
+                load(include_bytes!("../assets/icons/action-close.svg")),
+                load(include_bytes!("../assets/icons/action-save.svg")),
+                load(include_bytes!("../assets/icons/action-window.svg")),
+                load(include_bytes!("../assets/icons/action-capture.svg")),
+                load(include_bytes!("../assets/icons/action-swap.svg")),
+            ],
+        }
+    }
+
+    fn action(&self, label: &str) -> svg::Handle {
+        self.actions[action_glyph(label)].clone()
+    }
+}
+
+/// Which of [`Glyphs::actions`] stands for an action, going by the words of its label.
+fn action_glyph(label: &str) -> usize {
+    let label = label.to_lowercase();
+    let has = |words: &[&str]| {
+        label
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| words.contains(&word))
+    };
+    if has(&["copy"]) {
+        2
+    } else if has(&["paste", "type", "place"]) {
+        3
+    } else if has(&["delete", "forget", "remove", "unpair"]) {
+        4
+    } else if has(&["close", "cancel", "disconnect", "quit", "stop"]) {
+        5
+    } else if has(&["save", "download"]) {
+        6
+    } else if has(&["screenshot", "capture"]) {
+        8
+    } else if has(&["swap", "toggle", "switch"]) {
+        9
+    } else if has(&["focus", "move", "send", "window"]) {
+        7
+    } else if has(&["open", "show", "search", "go", "browse"]) {
+        1
+    } else {
+        0
+    }
+}
+
+fn query_is_visible(
+    query: &str,
+    action_query: &str,
+    aim_query: Option<&str>,
+    mode: bool,
+    has_levels: bool,
+) -> bool {
+    !query.is_empty()
+        || !action_query.is_empty()
+        || aim_query.is_some_and(|query| !query.is_empty())
+        || mode
+        || has_levels
+}
+
+fn query_progress_value(
+    visible: bool,
+    from: f32,
+    changed_at: Instant,
+    now: Instant,
+    animations: bool,
+) -> f32 {
+    let target = if visible { 1.0 } else { 0.0 };
+    if !animations {
+        return target;
+    }
+
+    let progress =
+        now.saturating_duration_since(changed_at).as_secs_f32() / QUERY_SLIDE.as_secs_f32();
+    let from = from.clamp(0.0, 1.0);
+    from + (target - from) * ease_out(progress)
 }
 
 /// Splits `title` into spans, drawing the chars at `highlight` in the accent color.
@@ -2597,6 +3183,52 @@ mod tests {
     use ::image::{Delay, Frame, Rgba, RgbaImage};
 
     use super::*;
+
+    #[test]
+    fn action_glyphs_go_by_the_words_of_the_label() {
+        assert_eq!(action_glyph("Open"), 1);
+        assert_eq!(action_glyph("Copy link"), 2);
+        assert_eq!(action_glyph("Type into Window"), 3);
+        assert_eq!(action_glyph("Toggle Fullscreen"), 9);
+        assert_eq!(action_glyph("Send to…"), 7);
+        assert_eq!(action_glyph("Run"), 0);
+        // "Copy" is a word in the label, not a substring of one.
+        assert_eq!(action_glyph("Photocopy"), 0);
+    }
+
+    #[test]
+    fn query_visibility_tracks_queries_modes_and_levels() {
+        assert!(!query_is_visible("", "", None, false, false));
+        assert!(query_is_visible("f", "", None, false, false));
+        assert!(query_is_visible("", "f", None, false, false));
+        assert!(query_is_visible("", "", Some("f"), false, false));
+        assert!(query_is_visible("", "", None, true, false));
+        assert!(query_is_visible("", "", None, false, true));
+    }
+
+    #[test]
+    fn query_progress_snaps_when_animations_are_disabled() {
+        let now = Instant::now();
+
+        assert_eq!(query_progress_value(true, 0.0, now, now, false), 1.0);
+        assert_eq!(query_progress_value(false, 1.0, now, now, false), 0.0);
+    }
+
+    #[test]
+    fn query_progress_reverses_from_its_current_value() {
+        let start = Instant::now();
+        let reversal = start + Duration::from_millis(40);
+        let current = query_progress_value(true, 0.0, start, reversal, true);
+
+        assert_eq!(
+            query_progress_value(false, current, reversal, reversal, true),
+            current
+        );
+        assert_eq!(
+            query_progress_value(false, current, reversal, reversal + QUERY_SLIDE, true),
+            0.0
+        );
+    }
 
     fn enter_event(repeat: bool) -> keyboard::Event {
         enter_event_with(repeat, keyboard::Modifiers::default())
