@@ -30,6 +30,8 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../LICENSE-APACHE
+      ../LICENSE-MIT
       ../src
       ../assets
       ../crates
@@ -57,6 +59,7 @@ rustPlatform.buildRustPackage {
     mkdir -p $out/share/flint/extensions
     cp -R extensions/. $out/share/flint/extensions/
     rm -f $out/bin/flint-ext-hello
+    install -Dm644 -t $out/share/doc/flint LICENSE-APACHE LICENSE-MIT
   '';
 
   postFixup = ''
