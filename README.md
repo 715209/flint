@@ -1,5 +1,8 @@
 # flint
-Fast, keyboard-driven launcher for Wayland: find something, pick an action, run it. Written in Rust.
+
+Fast, keyboard-driven launcher for Wayland: find something, pick an action, run it.
+
+![flint searching for "g", with GIMP selected and the Open action next to it](docs/banner.png)
 
 ## Install on NixOS
 
@@ -45,7 +48,23 @@ This installs `flint` and starts `flint daemon` as the systemd user service
 `inputs.flint.packages.${pkgs.stdenv.hostPlatform.system}.default` to your packages and start
 `flint daemon` from your compositor.
 
-## Install from source
+## Install on other distributions
+
+### Prebuilt binaries
+
+Each [release](https://github.com/715209/flint/releases) has a tarball for x86_64 and aarch64
+Linux (built on Ubuntu 24.04, so it needs glibc 2.39 or newer). It unpacks into `bin/` and
+`share/`, so it can go straight into `~/.local`:
+
+```sh
+tar -xzf flint-v*-x86_64-unknown-linux-gnu.tar.gz --strip-components=1 -C ~/.local
+```
+
+At runtime flint draws with Vulkan, or OpenGL ES when Vulkan is missing, so your GPU's
+Vulkan or Mesa driver has to be installed. Pasting into windows needs
+[`wtype`](https://github.com/atx/wtype).
+
+### Build from source
 
 You need a recent stable Rust (distribution packages are often too old; use
 [rustup](https://rustup.rs)), a C toolchain, `pkg-config`, and the Wayland and xkbcommon
@@ -57,11 +76,7 @@ sudo dnf install gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel       #
 sudo pacman -S --needed base-devel wayland libxkbcommon                        # Arch
 ```
 
-At runtime flint draws with Vulkan, or OpenGL ES when Vulkan is missing, so your GPU's
-Vulkan or Mesa driver has to be installed. Pasting into windows needs
-[`wtype`](https://github.com/atx/wtype).
-
-Build, then install the binaries to `~/.local/bin` and the bundled extensions next to them in
+The runtime needs are the same as above. Build, then install the binaries to `~/.local/bin` and the bundled extensions next to them in
 `~/.local/share/flint` (flint looks for them in `../share/flint/extensions` relative to its
 own binary):
 
@@ -74,7 +89,9 @@ mkdir -p ~/.local/share/flint
 cp -R extensions ~/.local/share/flint/
 ```
 
-Start the daemon with your session, either from your compositor's autostart or as a systemd
+### Start with your session
+
+Start the daemon from your compositor's autostart or as a systemd
 user service in `~/.config/systemd/user/flint.service`:
 
 ```ini
@@ -405,6 +422,12 @@ second Enter to confirm. Power runs no background process and has no settings.
 nix develop
 cargo run -- daemon
 ```
+
+## Made with AI
+
+Most of the code in this repository was written by an AI coding agent
+([Devin](https://devin.ai)). I directed the design, tested every change on my own desktop and
+reviewed what went in, but expect the code to read that way.
 
 ## Credits
 
