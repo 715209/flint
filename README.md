@@ -13,6 +13,17 @@ nix run github:715209/flint -- daemon
 nix run github:715209/flint -- toggle
 ```
 
+CI pushes x86_64 builds to a public [Cachix](https://flint.cachix.org) cache. To download them
+instead of compiling, add it to your NixOS configuration. It only helps when flint is built
+against the same nixpkgs as CI, so drop `inputs.nixpkgs.follows` below if you want cache hits.
+
+```nix
+nix.settings = {
+  extra-substituters = [ "https://flint.cachix.org" ];
+  extra-trusted-public-keys = [ "flint.cachix.org-1:C4erf2ijy2n04iiqD4N+qJrrRhJ8KHduSq71Vb4kAgU=" ];
+};
+```
+
 ### Home Manager
 
 Add the flake as an input and import the module:
