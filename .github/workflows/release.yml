@@ -36,6 +36,7 @@ jobs:
           done
           cp -R extensions "$name/share/flint/"
           cp README.md LICENSE-MIT LICENSE-APACHE config.example.toml "$name/share/doc/flint/"
+          cp assets/fonts/LICENSE.txt "$name/share/doc/flint/LICENSE-Inter.txt"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
