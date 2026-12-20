@@ -280,7 +280,7 @@ pub(crate) mod tests {
             MAX,
             DEVICE,
             props([
-                ("Alias", text("Headphones")),
+                ("Alias", text("Desk AirPods Max")),
                 ("Name", text("AirPods Max")),
                 ("Icon", text("audio-headset")),
                 ("Paired", true.into()),
@@ -292,7 +292,7 @@ pub(crate) mod tests {
             PRO,
             DEVICE,
             props([
-                ("Name", text("Earbuds")),
+                ("Name", text("AirPods Pro")),
                 ("Paired", true.into()),
                 ("Connected", false.into()),
             ]),
@@ -338,7 +338,7 @@ pub(crate) mod tests {
         assert_eq!(
             decoded.devices[MAX],
             Device {
-                title: "Headphones".into(),
+                title: "Desk AirPods Max".into(),
                 paired: true,
                 connected: true,
                 icon: "audio-headphones",
@@ -348,7 +348,7 @@ pub(crate) mod tests {
         assert_eq!(
             decoded.devices[PRO],
             Device {
-                title: "Earbuds".into(),
+                title: "AirPods Pro".into(),
                 paired: true,
                 connected: false,
                 icon: "bluetooth",
