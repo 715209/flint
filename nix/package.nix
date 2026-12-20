@@ -30,6 +30,8 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../LICENSE-APACHE
+      ../LICENSE-MIT
       ../src
       ../assets
       ../crates
@@ -57,6 +59,7 @@ rustPlatform.buildRustPackage {
     mkdir -p $out/share/flint/extensions
     cp -R extensions/. $out/share/flint/extensions/
     rm -f $out/bin/flint-ext-hello
+    install -Dm644 -t $out/share/doc/flint LICENSE-APACHE LICENSE-MIT
   '';
 
   postFixup = ''
@@ -66,8 +69,12 @@ rustPlatform.buildRustPackage {
   passthru = { inherit runtimeLibs; };
 
   meta = {
-    description = "Fast Spotlight-style application launcher for Wayland";
+    description = "Fast, keyboard-driven launcher for Wayland";
     homepage = "https://github.com/715209/flint";
+    license = with lib.licenses; [
+      mit
+      asl20
+    ];
     mainProgram = "flint";
     platforms = lib.platforms.linux;
   };

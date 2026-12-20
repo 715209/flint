@@ -12,7 +12,7 @@ let
 in
 {
   options.programs.flint = {
-    enable = lib.mkEnableOption "flint, a Spotlight-style application launcher for Wayland";
+    enable = lib.mkEnableOption "flint, a fast, keyboard-driven launcher for Wayland";
 
     package = lib.mkOption {
       type = lib.types.package;
