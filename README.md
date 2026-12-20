@@ -57,6 +57,7 @@ Linux (built on Ubuntu 24.04, so it needs glibc 2.39 or newer). It unpacks into 
 `share/`, so it can go straight into `~/.local`:
 
 ```sh
+mkdir -p ~/.local
 tar -xzf flint-v*-x86_64-unknown-linux-gnu.tar.gz --strip-components=1 -C ~/.local
 ```
 
