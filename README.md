@@ -45,7 +45,60 @@ This installs `flint` and starts `flint daemon` as the systemd user service
 `inputs.flint.packages.${pkgs.stdenv.hostPlatform.system}.default` to your packages and start
 `flint daemon` from your compositor.
 
-### niri
+## Install from source
+
+You need a recent stable Rust (distribution packages are often too old; use
+[rustup](https://rustup.rs)), a C toolchain, `pkg-config`, and the Wayland and xkbcommon
+libraries:
+
+```sh
+sudo apt install build-essential pkg-config libwayland-dev libxkbcommon-dev    # Debian, Ubuntu
+sudo dnf install gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel       # Fedora
+sudo pacman -S --needed base-devel wayland libxkbcommon                        # Arch
+```
+
+At runtime flint draws with Vulkan, or OpenGL ES when Vulkan is missing, so your GPU's
+Vulkan or Mesa driver has to be installed. Pasting into windows needs
+[`wtype`](https://github.com/atx/wtype).
+
+Build, then install the binaries to `~/.local/bin` and the bundled extensions next to them in
+`~/.local/share/flint` (flint looks for them in `../share/flint/extensions` relative to its
+own binary):
+
+```sh
+git clone https://github.com/715209/flint
+cd flint
+cargo build --release --workspace
+install -Dm755 -t ~/.local/bin target/release/flint target/release/flint-ext-{bluetooth,emoji,gifs,media,speedtest,translate,websearch}
+mkdir -p ~/.local/share/flint
+cp -R extensions ~/.local/share/flint/
+```
+
+Start the daemon with your session, either from your compositor's autostart or as a systemd
+user service in `~/.config/systemd/user/flint.service`:
+
+```ini
+[Unit]
+Description=flint launcher
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/flint daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+```sh
+systemctl --user enable --now flint
+```
+
+The configuration lives in `~/.config/flint/config.toml`; see
+[config.example.toml](config.example.toml).
+
+## niri
 
 ```kdl
 binds {
