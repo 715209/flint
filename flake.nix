@@ -1,5 +1,5 @@
 {
-  description = "Fast Spotlight-style application launcher for Wayland";
+  description = "Fast, keyboard-driven launcher for Wayland";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

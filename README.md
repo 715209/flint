@@ -1,5 +1,5 @@
 # flint
-Fast Spotlight-style application launcher for Wayland, written in Rust
+Fast, keyboard-driven launcher for Wayland: find something, pick an action, run it. Written in Rust.
 
 ## Install on NixOS
 
@@ -352,3 +352,18 @@ second Enter to confirm. Power runs no background process and has no settings.
 nix develop
 cargo run -- daemon
 ```
+
+## Credits
+
+Inspired by [Quicksilver](https://qsapp.com), which started the find-something, pick-an-action
+idea on the Mac, and [Tuna](https://tunaformac.com), which brought it to today's macOS.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. The bundled Inter fonts are under the SIL Open
+Font License; see [assets/fonts/LICENSE.txt](assets/fonts/LICENSE.txt).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
+in this work, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.

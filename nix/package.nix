@@ -66,8 +66,12 @@ rustPlatform.buildRustPackage {
   passthru = { inherit runtimeLibs; };
 
   meta = {
-    description = "Fast Spotlight-style application launcher for Wayland";
+    description = "Fast, keyboard-driven launcher for Wayland";
     homepage = "https://github.com/715209/flint";
+    license = with lib.licenses; [
+      mit
+      asl20
+    ];
     mainProgram = "flint";
     platforms = lib.platforms.linux;
   };
