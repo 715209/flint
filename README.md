@@ -1,5 +1,8 @@
 # flint
-Fast, keyboard-driven launcher for Wayland: find something, pick an action, run it. Written in Rust.
+
+Fast, keyboard-driven launcher for Wayland: find something, pick an action, run it.
+
+![flint searching for "g", with GIMP selected and the Open action next to it](docs/banner.png)
 
 ## Install on NixOS
 
@@ -8,6 +11,17 @@ Try it without installing (start the daemon, then toggle it from another termina
 ```sh
 nix run github:715209/flint -- daemon
 nix run github:715209/flint -- toggle
+```
+
+CI pushes x86_64 builds to a public [Cachix](https://flint.cachix.org) cache. To download them
+instead of compiling, add it to your NixOS configuration. It only helps when flint is built
+against the same nixpkgs as CI, so drop `inputs.nixpkgs.follows` below if you want cache hits.
+
+```nix
+nix.settings = {
+  extra-substituters = [ "https://flint.cachix.org" ];
+  extra-trusted-public-keys = [ "flint.cachix.org-1:C4erf2ijy2n04iiqD4N+qJrrRhJ8KHduSq71Vb4kAgU=" ];
+};
 ```
 
 ### Home Manager
@@ -45,7 +59,75 @@ This installs `flint` and starts `flint daemon` as the systemd user service
 `inputs.flint.packages.${pkgs.stdenv.hostPlatform.system}.default` to your packages and start
 `flint daemon` from your compositor.
 
-### niri
+## Install on other distributions
+
+### Prebuilt binaries
+
+Each [release](https://github.com/715209/flint/releases) has a tarball for x86_64 and aarch64
+Linux (built on Ubuntu 24.04, so it needs glibc 2.39 or newer). It unpacks into `bin/` and
+`share/`, so it can go straight into `~/.local`:
+
+```sh
+mkdir -p ~/.local
+tar -xzf flint-v*-x86_64-unknown-linux-gnu.tar.gz --strip-components=1 -C ~/.local
+```
+
+At runtime flint draws with Vulkan, or OpenGL ES when Vulkan is missing, so your GPU's
+Vulkan or Mesa driver has to be installed. Pasting into windows needs
+[`wtype`](https://github.com/atx/wtype).
+
+### Build from source
+
+You need a recent stable Rust (distribution packages are often too old; use
+[rustup](https://rustup.rs)), a C toolchain, `pkg-config`, and the Wayland and xkbcommon
+libraries:
+
+```sh
+sudo apt install build-essential pkg-config libwayland-dev libxkbcommon-dev    # Debian, Ubuntu
+sudo dnf install gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel       # Fedora
+sudo pacman -S --needed base-devel wayland libxkbcommon                        # Arch
+```
+
+The runtime needs are the same as above. Build, then install the binaries to `~/.local/bin` and the bundled extensions next to them in
+`~/.local/share/flint` (flint looks for them in `../share/flint/extensions` relative to its
+own binary):
+
+```sh
+git clone https://github.com/715209/flint
+cd flint
+cargo build --release --workspace
+install -Dm755 -t ~/.local/bin target/release/flint target/release/flint-ext-{bluetooth,emoji,gifs,media,speedtest,translate,websearch}
+mkdir -p ~/.local/share/flint
+cp -R extensions ~/.local/share/flint/
+```
+
+### Start with your session
+
+Start the daemon from your compositor's autostart or as a systemd
+user service in `~/.config/systemd/user/flint.service`:
+
+```ini
+[Unit]
+Description=flint launcher
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/flint daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+```sh
+systemctl --user enable --now flint
+```
+
+The configuration lives in `~/.config/flint/config.toml`; see
+[config.example.toml](config.example.toml).
+
+## niri
 
 ```kdl
 binds {
@@ -352,6 +434,12 @@ second Enter to confirm. Power runs no background process and has no settings.
 nix develop
 cargo run -- daemon
 ```
+
+## Made with AI
+
+Most of the code in this repository was written by an AI coding agent
+([Devin](https://devin.ai)). I directed the design, tested every change on my own desktop and
+reviewed what went in, but expect the code to read that way.
 
 ## Credits
 
